@@ -1040,15 +1040,15 @@ def cmd_from_synthea(args: argparse.Namespace) -> int:
             hint=f"Known: {', '.join(sorted(registry.by_id))}.",
         )
     out = Path(args.out)
-    if out.exists() and not out.is_dir():
-        raise UsageError(f"--out {out} exists and is not a folder.")
+    # Checked before any Bundle is read. PATH and --out are never printed:
+    # Synthea names files after patients, and a folder can be named so too.
     check_out(Path(args.path), out)
     run = generate_from_synthea(Path(args.path), hospital, seed=args.seed)
     write_run(run, out)
     written = sum(run.counts.values())
     counts = ", ".join(f"{kind} {n}" for kind, n in sorted(run.counts.items()))
     print(f"read {run.bundles} Bundle file(s), {run.studies} imaging study(ies), seed {args.seed}")
-    print(f"wrote {written} message(s) to {out} ({counts or 'none'}) and {INDEX_NAME}")
+    print(f"wrote {written} message(s) to --out ({counts or 'none'}) and {INDEX_NAME}")
     if run.skipped:
         for reason, n in sorted(Counter(k.reason for k in run.skipped).items()):
             print(f"  skipped {n} study(ies): {reason}", file=sys.stderr)

@@ -20,9 +20,15 @@ never by their name: Synthea names each file after its patient.
 
 No clock, no network: the same input, seed and profile give the same
 bytes. Everything is rendered in memory and checked before ``write_run``
-writes a file, so a usage error leaves nothing behind. A study that cannot
-be rendered as messages the listener accepts is skipped with a fixed
-reason (never a value), and the run reports it.
+writes a file, so a usage error leaves nothing behind; ``write_run`` then
+writes into a new folder beside ``--out`` and publishes it in one rename
+(or moves the files into an empty ``--out``), so a failed write leaves no
+partial output either. A study that cannot be
+rendered as messages the listener accepts is skipped with a fixed reason
+(never a value), and the run reports it. Errors name PATH and ``--out`` by
+their option, never by the path, and the index names an ImagingStudy by
+its UUID id or by its position ("file 3 entry 7"), never by a fullUrl or a
+free-text id.
 """
 
 from __future__ import annotations
@@ -31,16 +37,20 @@ import base64
 import binascii
 import hashlib
 import json
+import os
 import random
 import re
+import tempfile
 import unicodedata
 from collections import Counter
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from ..config import HospitalConfig
+from ..demofiles import OwnedFiles, remove_owned
 from ..errors import UsageError
 from ..fromfhir import Mrn, escape, mrn_systems, pick_mrn, pid_segment
 from ..hl7time import format_hl7_ts
@@ -77,8 +87,15 @@ SKIP_CLASS = "the Encounter class has no HL7 table 0004 patient class"
 SKIP_INPATIENT = "an inpatient Encounter, and the profile does not expect ADT^A01"
 SKIP_REPORT_STATUS = "the linked DiagnosticReport's status has no ORU result status"
 SKIP_REPORT_COUNT = "more than one DiagnosticReport names the ImagingStudy"
-SKIP_REPORT_TEXT = "the linked DiagnosticReport's text is unreadable, over 32 KiB or over 500 lines"
+SKIP_REPORT_TEXT = (
+    "the linked DiagnosticReport's text is unreadable, over 32 KiB or over 499 lines"
+    " (500 with the synthetic line)"
+)
 SKIP_TOO_LARGE = "a rendered message would be over 64 KiB"
+SKIP_OTHER_PATIENT = "a linked Encounter, ServiceRequest or DiagnosticReport names another Patient"
+SKIP_OFFSET_SECONDS = (
+    "a time's local UTC offset has seconds (before about 1972), which an HL7 offset cannot hold"
+)
 
 # Encounter.class (v3 ActCode) to PV1-2 (table 0004), the reverse of the
 # IG map hl7bridge reads PV1-2 with; inpatient codes give an ADT^A01.
@@ -117,7 +134,11 @@ _CODE_SYSTEMS = {
 }
 LOCAL_CODE_SYSTEM = "99HUB"
 _MODALITY = re.compile(r"[A-Z]{2,3}")
-_UID = re.compile(r"[0-9]+(\.[0-9]+)*")
+# A DICOM UID (PS3.5 9.1): two or more numeric components, no leading zeros.
+_UID = re.compile(r"(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*))+")
+_DICOM_UID_SYSTEM = "urn:dicom:uid"
+_URI_SYSTEM = "urn:ietf:rfc:3986"  # Synthea's: value urn:oid:<uid>
+_UUID = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 _FHIR_DATETIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T.+")
 _FULL_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 _FHIR_CODE = re.compile(r"[^\s]+( [^\s]+)*")
@@ -141,6 +162,9 @@ REPORT_DELAY_MINUTES = (20, 240)
 
 @dataclass(frozen=True, slots=True)
 class Skip:
+    """A study not written. ``imaging_study`` is the study's label, never
+    a fullUrl or a free-text id."""
+
     source: str
     imaging_study: str
     reason: str
@@ -164,8 +188,9 @@ class SyntheaRun:
 @dataclass(slots=True)
 class _Study:
     source: str
-    ref: str
-    sort_index: int
+    ref: str  # the raw reference, hashed into keys; never published
+    label: str  # what the index and the skip list show
+    position: tuple[int, int]  # (file number, entry number): read order
     patient: dict[str, Any]
     mrn: Mrn
     started: datetime
@@ -183,6 +208,12 @@ class _Study:
     report_status: str
     report_issued: datetime | None
     report_lines: list[str] | None
+
+    @property
+    def identity(self) -> tuple[str, str, str]:
+        """One study of one patient: the MRN system and value, and the
+        ImagingStudy reference. Two copies with one identity are one study."""
+        return (self.mrn.system, self.mrn.value, self.ref)
 
 
 @dataclass(slots=True)
@@ -203,22 +234,43 @@ class _StudySkipped(Exception):
 # -- reading -------------------------------------------------------------------------------
 
 
+def _is_link(path: Path) -> bool:
+    """A symbolic link, or on Windows a directory junction (which
+    ``is_symlink`` does not report)."""
+    return path.is_symlink() or path.is_junction()
+
+
+def _raise(exc: OSError) -> None:
+    raise exc
+
+
+def _json_files(root: Path) -> Iterator[Path]:
+    """Every ``*.json`` file below ``root``. A linked folder (symlink or
+    junction) is not entered, so nothing outside PATH is read: ``rglob``
+    and ``os.walk`` both descend into a junction on Windows."""
+    for dirpath, dirnames, filenames in os.walk(root, onerror=_raise):
+        base = Path(dirpath)
+        dirnames[:] = sorted(d for d in dirnames if not _is_link(base / d))
+        for name in filenames:
+            candidate = base / name
+            if candidate.suffix == ".json" and candidate.is_file():
+                yield candidate
+
+
 def bundle_files(path: Path) -> list[Path]:
     """``path`` itself when it is a file, else every ``*.json`` below it
-    (the suffix matched exactly, on every OS), sorted by relative path."""
+    (the suffix matched exactly, on every OS), sorted by relative path.
+    Errors name PATH, never the path: Synthea names files after patients."""
     if path.is_file():
         return [path]
     if not path.exists():
-        raise UsageError(f"{path} does not exist.", hint="Point PATH at Synthea's output/fhir.")
-    files = sorted(
-        (p for p in path.rglob("*") if p.suffix == ".json" and p.is_file()),
-        key=lambda p: p.relative_to(path).as_posix(),
-    )
+        raise UsageError("PATH does not exist.", hint="Point PATH at Synthea's output/fhir.")
+    files = sorted(_json_files(path), key=lambda p: p.relative_to(path).as_posix())
     if not files:
-        raise UsageError(f"no *.json files under {path}.", hint="Point PATH at output/fhir.")
+        raise UsageError("no *.json files under PATH.", hint="Point PATH at output/fhir.")
     if len(files) > MAX_FILES:
         raise UsageError(
-            f"{len(files)} files under {path}; the limit is {MAX_FILES}.",
+            f"{len(files)} files under PATH; the limit is {MAX_FILES}.",
             hint="Split the input into smaller folders.",
         )
     return files
@@ -349,29 +401,48 @@ def _modality(study: dict[str, Any]) -> str:
 
 
 def _study_uid(study: dict[str, Any]) -> str | None:
+    """The study instance UID, for the index only: from an identifier under
+    ``urn:dicom:uid`` (value bare, or prefixed ``urn:oid:`` or
+    ``urn:dicom:uid:``) or a ``urn:ietf:rfc:3986`` one whose value is
+    ``urn:oid:<uid>`` (Synthea's form). An accession or any other
+    identifier is never taken for it, however numeric."""
     for ident in _list(study.get("identifier")):
-        value = _str(_obj(ident).get("value"))
-        uid = value.removeprefix("urn:oid:")
-        if _UID.fullmatch(uid) and len(uid) <= 64:
-            return uid
+        ident = _obj(ident)
+        system, value = _str(ident.get("system")), _str(ident.get("value"))
+        if system == _DICOM_UID_SYSTEM:
+            for prefix in ("urn:oid:", "urn:dicom:uid:"):
+                if value.startswith(prefix):
+                    value = value[len(prefix) :]
+                    break
+        elif system == _URI_SYSTEM and value.startswith("urn:oid:"):
+            value = value[len("urn:oid:") :]
+        else:
+            continue
+        if _UID.fullmatch(value) and len(value) <= 64:
+            return value
     return None
 
 
 def _report_text(report: dict[str, Any]) -> list[str]:
+    """The linked report's lines, escaped. The cap leaves room for the
+    synthetic line, so a report is never more than MAX_REPORT_LINES OBX."""
     text = _str(report.get("conclusion"))
     if not text:
         for form in _list(report.get("presentedForm")):
             form = _obj(form)
-            if _str(form.get("contentType")).startswith("text/plain") and form.get("data"):
+            if _str(form.get("contentType")).startswith("text/plain") and "data" in form:
+                data = form["data"]
+                if not isinstance(data, str):  # a number, list or object is not base64
+                    raise _StudySkipped(SKIP_REPORT_TEXT)
                 try:
-                    text = base64.b64decode(_str(form["data"]), validate=True).decode("utf-8")
+                    text = base64.b64decode(data, validate=True).decode("utf-8")
                 except (binascii.Error, ValueError):
                     raise _StudySkipped(SKIP_REPORT_TEXT) from None
                 break
     if len(text.encode("utf-8")) > MAX_REPORT_TEXT_BYTES:
         raise _StudySkipped(SKIP_REPORT_TEXT)
     lines = [line for line in (escape(raw) for raw in text.splitlines()) if line]
-    if len(lines) > MAX_REPORT_LINES:
+    if len(lines) > MAX_REPORT_LINES - 1:  # the synthetic line is the last OBX
         raise _StudySkipped(SKIP_REPORT_TEXT)
     return lines
 
@@ -404,9 +475,12 @@ def _patient_shape_ok(patient: dict[str, Any]) -> bool:
     return isinstance(patient.get("gender", ""), str)
 
 
-def _birth_date_ok(value: Any) -> bool:
-    if value is None:
+def _birth_date_ok(patient: dict[str, Any]) -> bool:
+    """No ``birthDate`` at all (PID-7 empty), or a full date in BIRTH_YEARS.
+    JSON null is not absent: it is skipped, never written as "None"."""
+    if "birthDate" not in patient:
         return True
+    value = patient["birthDate"]
     if not isinstance(value, str) or not _FULL_DATE.fullmatch(value):
         return False
     try:
@@ -438,11 +512,14 @@ class _Planner:
         self.seed = seed
         self.systems = mrn_systems(hospital)
         self.studies: list[_Study] = []
-        self.skipped: list[Skip] = []
-        self.seen: set[tuple[str, str]] = set()
+        # (read position, skip): sorted by position when the run is done
+        self.skipped: list[tuple[tuple[int, int], Skip]] = []
         self.total = 0
 
-    def read(self, bundle: dict[str, Any], source: str) -> None:
+    def skip(self, position: tuple[int, int], source: str, label: str, reason: str) -> None:
+        self.skipped.append((position, Skip(source, label, reason)))
+
+    def read(self, bundle: dict[str, Any], source: str, file_no: int) -> None:
         refs = _Refs(bundle)
         reports: dict[int, list[dict[str, Any]]] = {}
         for _, _, report in refs.of_type("DiagnosticReport"):
@@ -457,17 +534,20 @@ class _Planner:
                     f"more than {MAX_STUDIES} imaging studies; the limit is {MAX_STUDIES}.",
                     hint="Split the input into smaller folders.",
                 )
+            position = (file_no, n + 1)
             rid = _str(study.get("id"))
-            ref = f"ImagingStudy/{rid}" if rid else full_url or f"{source} entry {n + 1}"
+            # The index shows a UUID id (Synthea's), else the position: a
+            # fullUrl can be a file URL and an id can be free text.
+            label = f"ImagingStudy/{rid}" if _UUID.fullmatch(rid) else f"{source} entry {n + 1}"
             if not (rid or full_url):  # keys would move with the file's position
-                self.skipped.append(Skip(source, ref, SKIP_NO_ID))
+                self.skip(position, source, label, SKIP_NO_ID)
                 continue
+            ref = f"ImagingStudy/{rid}" if rid else full_url
             try:
-                planned = self._plan(refs, reports, study, source, ref)
+                planned = self._plan(refs, reports, study, source, ref, label, position)
             except _StudySkipped as skip:
-                self.skipped.append(Skip(source, ref, skip.reason))
+                self.skip(position, source, label, skip.reason)
                 continue
-            self.seen.add((planned.mrn.value, ref))
             self.studies.append(planned)
 
     def _patient(
@@ -478,7 +558,7 @@ class _Planner:
             raise _StudySkipped(SKIP_NO_PATIENT)
         if not _patient_shape_ok(patient):
             raise _StudySkipped(SKIP_PATIENT_SHAPE)
-        if not _birth_date_ok(patient.get("birthDate")):
+        if not _birth_date_ok(patient):
             raise _StudySkipped(SKIP_BIRTH_DATE)
         try:
             mrn = pick_mrn(patient, self.systems)
@@ -488,6 +568,14 @@ class _Planner:
             raise _StudySkipped(SKIP_UNSAFE_MRN)
         return patient, mrn
 
+    @staticmethod
+    def _same_patient(refs: _Refs, linked: dict[str, Any], patient: dict[str, Any]) -> None:
+        """A linked resource with a ``subject`` must name the study's own
+        Patient (by fullUrl or Type/id), else the study is skipped: its
+        visit, order or report text belongs to someone else."""
+        if "subject" in linked and refs.get(linked["subject"], "Patient") is not patient:
+            raise _StudySkipped(SKIP_OTHER_PATIENT)
+
     def _plan(
         self,
         refs: _Refs,
@@ -495,10 +583,10 @@ class _Planner:
         study: dict[str, Any],
         source: str,
         ref: str,
+        label: str,
+        position: tuple[int, int],
     ) -> _Study:
         patient, mrn = self._patient(refs, study, source)
-        if (mrn.value, ref) in self.seen:
-            raise _StudySkipped(SKIP_DUPLICATE)
         started = _when(study.get("started"), SKIP_STARTED)
         modality = _modality(study)
 
@@ -509,6 +597,7 @@ class _Planner:
         # listener writes nothing for an ADT with no PV1-19 and answers AE.
         visit_of = f"study|{ref}"
         if encounter is not None:
+            self._same_patient(refs, encounter, patient)
             code = _str(_obj(encounter.get("class")).get("code"))
             if code not in _PATIENT_CLASS:
                 raise _StudySkipped(SKIP_CLASS)
@@ -520,7 +609,7 @@ class _Planner:
             encounter_start = _optional_when(_obj(encounter.get("period")).get("start"))
             enc_id = _str(encounter.get("id"))
             visit_of = f"Encounter/{enc_id}" if enc_id else str(study["encounter"]["reference"])
-        visit = "V" + _hash("visit", mrn.value, visit_of)[:15]
+        visit = "V" + _hash("visit", mrn.system, mrn.value, visit_of)[:15]
 
         order = None
         for based_on in _list(study.get("basedOn")):
@@ -532,6 +621,7 @@ class _Planner:
         authored = None
         linked = list(reports.get(id(study), []))
         if order is not None:
+            self._same_patient(refs, order, patient)
             order_code = _obj(order.get("code"))
             if _list(order_code.get("coding")) or order_code.get("text"):
                 concept = order_code
@@ -540,6 +630,8 @@ class _Planner:
             linked += [r for r in reports.get(id(order), []) if r not in linked]
         code, code_text, code_system = _procedure(concept, modality)
 
+        for report in linked:
+            self._same_patient(refs, report, patient)
         status, issued, lines = "F", None, None
         if len(linked) > 1:
             raise _StudySkipped(SKIP_REPORT_COUNT)
@@ -560,7 +652,8 @@ class _Planner:
         return _Study(
             source=source,
             ref=ref,
-            sort_index=len(self.studies),
+            label=label,
+            position=position,
             patient=patient,
             mrn=mrn,
             started=started,
@@ -570,7 +663,7 @@ class _Planner:
             code_system=code_system,
             priority=priority,
             study_uid=_study_uid(study),
-            visit_key=f"{mrn.value}|{visit_of}",
+            visit_key="\x1f".join((mrn.system, mrn.value, visit_of)),
             visit=visit,
             patient_class=patient_class,
             encounter_start=encounter_start,
@@ -593,6 +686,14 @@ class _Timed:
     lines: list[str]
 
 
+@dataclass(slots=True)
+class _Rendered:
+    timed: _Timed
+    accession: str
+    orm: _Message
+    oru: _Message
+
+
 class _Writer:
     def __init__(self, hospital: HospitalConfig, seed: int) -> None:
         self.hospital = hospital
@@ -610,23 +711,35 @@ class _Writer:
         local = self.local(at)
         return local.replace(fold=1 - local.fold).utcoffset() != local.utcoffset()
 
+    def offset_has_seconds(self, at: datetime) -> bool:
+        """True when the local UTC offset at ``at`` is not whole minutes
+        (local mean time before about 1972). An HL7 offset is +HHMM, so
+        writing it would move the instant by those seconds."""
+        offset = self.local(at).utcoffset()
+        return offset is not None and offset.total_seconds() % 60 != 0
+
     def finish(self, message_type: str, app: str, at: datetime, s: _Study, *body: str) -> str:
         """The message: MSH, then ``body``. MSH-10 hashes the seed, the
-        study and the body, so a changed message never reuses a control id."""
-        control = "S" + _hash(str(self.seed), message_type, s.ref, *body)[:19]
+        study and the whole message with MSH-10 left empty (every other MSH
+        field included), so a changed message never reuses a control id."""
         h = self.hospital
-        header = msh(
-            sending_app=app,
-            sending_facility=h.facility_codes[0],
-            receiving_app="HL7BRIDGE",
-            receiving_facility="HUB",
-            ts=self.local(at),
-            include_offset=h.timestamps_include_offset,
-            message_type=message_type,
-            control_id=control,
-            version=h.hl7_version,
-        )
-        return message(header, *body)
+
+        def header(control: str) -> str:
+            return msh(
+                sending_app=app,
+                sending_facility=h.facility_codes[0],
+                receiving_app="HL7BRIDGE",
+                receiving_facility="HUB",
+                ts=self.local(at),
+                include_offset=h.timestamps_include_offset,
+                message_type=message_type,
+                control_id=control,
+                version=h.hl7_version,
+            )
+
+        draft = message(header(""), *body)
+        control = "S" + _hash(str(self.seed), message_type, s.ref, draft)[:19]
+        return message(header(control), *body)
 
     def pid(self, s: _Study) -> str:
         return pid_segment(self.hospital, s.patient, s.mrn)
@@ -638,16 +751,16 @@ class _Writer:
             fields[44] = self.ts(admitted)
         return seg(*fields).rstrip("|")
 
-    def order_fields(self, accession: str, placer: str) -> tuple[str, str, str, str]:
-        """(ORC-2, ORC-3, OBR-2, OBR-3) with the accession where the
-        profile reads it and the placer number in ORC-2 and OBR-2."""
+    def order_numbers(self, accession: str, placer: str) -> tuple[str, str]:
+        """(placer number, filler number), the same in ORC and OBR. The
+        accession goes where the profile reads it: when that is ORC-2 or
+        OBR-2 it is the placer number in both, when ORC-3 or OBR-3 the
+        filler number in both. Else the placer is the hashed one and the
+        filler empty."""
         where = self.hospital.accession_field
-        return (
-            accession if where == "ORC-2" else placer,
-            accession if where == "ORC-3" else "",
-            accession if where == "OBR-2" else placer,
-            accession if where == "OBR-3" else "",
-        )
+        placer_no = accession if where in ("ORC-2", "OBR-2") else placer
+        filler_no = accession if where in ("ORC-3", "OBR-3") else ""
+        return placer_no, filler_no
 
     def adt(self, s: _Study, event: str, at: datetime) -> str:
         trigger = event.split("^")[1]
@@ -661,10 +774,10 @@ class _Writer:
             self.pv1(s, s.encounter_start),
         )
 
-    def _obr(self, s: _Study, obr2: str, obr3: str, **times: str) -> str:
+    def _obr(self, s: _Study, placer_no: str, filler_no: str, **times: str) -> str:
         return obr(
-            placer=obr2,
-            filler=obr3,
+            placer=placer_no,
+            filler=filler_no,
             procedure_code=s.code,
             procedure_desc=s.code_text,
             code_system=s.code_system,
@@ -674,7 +787,7 @@ class _Writer:
         )
 
     def orm(self, s: _Study, accession: str, placer: str, at: datetime) -> str:
-        orc2, orc3, obr2, obr3 = self.order_fields(accession, placer)
+        placer_no, filler_no = self.order_numbers(accession, placer)
         return self.finish(
             "ORM^O01",
             "RIS",
@@ -682,12 +795,12 @@ class _Writer:
             s,
             self.pid(s),
             self.pv1(s, None),
-            seg("ORC", "NW", orc2, orc3, "", "", "", "", "", self.ts(at)),
-            self._obr(s, obr2, obr3).rstrip("|"),
+            seg("ORC", "NW", placer_no, filler_no, "", "", "", "", "", self.ts(at)),
+            self._obr(s, placer_no, filler_no).rstrip("|"),
         )
 
     def oru(self, s: _Study, accession: str, placer: str, at: datetime, lines: list[str]) -> str:
-        orc2, orc3, obr2, obr3 = self.order_fields(accession, placer)
+        placer_no, filler_no = self.order_numbers(accession, placer)
         status = s.report_status
         obx = [
             seg("OBX", str(n), "TX", "RPT^Report Text", "", line, "", "", "", "", "", status)
@@ -700,69 +813,88 @@ class _Writer:
             s,
             self.pid(s),
             self.pv1(s, None),
-            seg("ORC", "RE", orc2, orc3),
+            seg("ORC", "RE", placer_no, filler_no),
             self._obr(
-                s, obr2, obr3, observed=self.ts(s.started), result_ts=self.ts(at), status=status
+                s,
+                placer_no,
+                filler_no,
+                observed=self.ts(s.started),
+                result_ts=self.ts(at),
+                status=status,
             ),
             *obx,
         )
 
 
-def _time(planner: _Planner, writer: _Writer) -> list[_Timed]:
-    """Seeded times and report lines for each study, oldest exam first. A
-    study whose times cannot be written in order is skipped."""
-    timed: list[_Timed] = []
-    ordered = sorted(planner.studies, key=lambda s: (s.started, s.source, s.ref, s.sort_index))
-    for seq, s in enumerate(ordered):
-        rng = random.Random(f"{planner.seed}|{s.mrn.value}|{s.ref}")
-        lead = rng.randint(*ORDER_LEAD_MINUTES)
-        delay = rng.randint(*REPORT_DELAY_MINUTES)
-        findings = rng.choice(FINDINGS)
-        impression = rng.choice(IMPRESSIONS)
+def _time(s: _Study, seq: int, seed: int, writer: _Writer) -> _Timed:
+    """Seeded times and report lines for one study, or a skip when its
+    times cannot be written as the same instants."""
+    rng = random.Random("\x1f".join((str(seed), *s.identity)))
+    lead = rng.randint(*ORDER_LEAD_MINUTES)
+    delay = rng.randint(*REPORT_DELAY_MINUTES)
+    findings = rng.choice(FINDINGS)
+    impression = rng.choice(IMPRESSIONS)
 
-        order_at = s.authored
-        if order_at is None:
-            order_at = s.started - timedelta(minutes=lead)
-            if s.encounter_start is not None:
-                order_at = max(order_at, s.encounter_start)
-        report_at = s.report_issued or s.started + timedelta(minutes=delay)
-        times = [t for t in (s.encounter_start, order_at, s.started, report_at) if t is not None]
-        if not writer.hospital.timestamps_include_offset and any(
-            writer.ambiguous(t) for t in times
-        ):
-            planner.skipped.append(Skip(s.source, s.ref, SKIP_REPEATED_HOUR))
-            continue
-        lines = s.report_lines or [f"EXAM: {s.code_text}", findings, impression]
-        timed.append(_Timed(s, seq, order_at, report_at, [*lines, SYNTHETIC_LINE]))
-    return timed
+    order_at = s.authored
+    if order_at is None:
+        order_at = s.started - timedelta(minutes=lead)
+        if s.encounter_start is not None:
+            order_at = max(order_at, s.encounter_start)
+    report_at = s.report_issued or s.started + timedelta(minutes=delay)
+    times = [t for t in (s.encounter_start, order_at, s.started, report_at) if t is not None]
+    if writer.hospital.timestamps_include_offset:
+        if any(writer.offset_has_seconds(t) for t in times):
+            raise _StudySkipped(SKIP_OFFSET_SECONDS)
+    elif any(writer.ambiguous(t) for t in times):
+        raise _StudySkipped(SKIP_REPEATED_HOUR)
+    lines = s.report_lines or [f"EXAM: {s.code_text}", findings, impression]
+    return _Timed(s, seq, order_at, report_at, [*lines, SYNTHETIC_LINE])
+
+
+def _render_one(s: _Study, seq: int, seed: int, writer: _Writer) -> _Rendered:
+    t = _time(s, seq, seed, writer)
+    accession = "A" + _hash("accession", *s.identity)[:15]
+    placer = "P" + _hash("placer", *s.identity)[:15]
+    orm_text = writer.orm(s, accession, placer, t.order_at)
+    oru_text = writer.oru(s, accession, placer, t.report_at, t.lines)
+    adt_text = writer.adt(s, "ADT^A04", t.order_at)  # the same size as the one written
+    if any(len(x.encode("utf-8")) > MAX_MESSAGE_BYTES for x in (orm_text, oru_text, adt_text)):
+        raise _StudySkipped(SKIP_TOO_LARGE)
+    orm = _Message(t.order_at, 1, seq, "ORM^O01", orm_text)
+    oru = _Message(t.report_at, 2, seq, "ORU^R01", oru_text)
+    return _Rendered(t, accession, orm, oru)
 
 
 def _render(planner: _Planner, run: SyntheaRun) -> None:
     hospital = planner.hospital
     writer = _Writer(hospital, planner.seed)
-    timed = _time(planner, writer)
+    # seq breaks ties in feed order: oldest exam first, then read order.
+    by_exam = sorted(planner.studies, key=lambda s: (s.started, s.position))
+    seqs = {id(s): seq for seq, s in enumerate(by_exam)}
 
-    def too_large(*texts: str) -> bool:
-        return any(len(text.encode("utf-8")) > MAX_MESSAGE_BYTES for text in texts)
-
-    # Orders and reports first, so a study skipped for size gives no ADT time.
-    rendered: list[tuple[_Timed, str, str, _Message, _Message]] = []
-    for t in timed:
-        s = t.study
-        accession = "A" + _hash("accession", s.mrn.value, s.ref)[:15]
-        placer = "P" + _hash("placer", s.mrn.value, s.ref)[:15]
-        orm_text = writer.orm(s, accession, placer, t.order_at)
-        oru_text = writer.oru(s, accession, placer, t.report_at, t.lines)
-        if too_large(orm_text, oru_text, writer.adt(s, "ADT^A04", t.order_at)):
-            planner.skipped.append(Skip(s.source, s.ref, SKIP_TOO_LARGE))
+    # Copies of one study (the same MRN and ImagingStudy) are rendered in
+    # read order and the first that renders is written; a copy skipped for
+    # its own reason never makes a later good copy a duplicate.
+    rendered: list[_Rendered] = []
+    written: set[tuple[str, str, str]] = set()
+    for s in planner.studies:
+        try:
+            one = _render_one(s, seqs[id(s)], planner.seed, writer)
+        except _StudySkipped as skip:
+            planner.skip(s.position, s.source, s.label, skip.reason)
             continue
-        orm = _Message(t.order_at, 1, t.seq, "ORM^O01", orm_text)
-        oru = _Message(t.report_at, 2, t.seq, "ORU^R01", oru_text)
-        rendered.append((t, accession, placer, orm, oru))
+        if s.identity in written:
+            planner.skip(s.position, s.source, s.label, SKIP_DUPLICATE)
+            continue
+        written.add(s.identity)
+        rendered.append(one)
+    rendered.sort(key=lambda r: r.timed.seq)
+
     # A visit's ADT comes before every order in it: the earliest of the
     # encounter start and the order times of all its written studies.
     visit_at: dict[str, datetime] = {}
-    for t, *_ in rendered:
+    for r in rendered:
+        t = r.timed
         first = min(x for x in (t.study.encounter_start, t.order_at) if x is not None)
         key = t.study.visit_key
         visit_at[key] = min(visit_at.get(key, first), first)
@@ -770,27 +902,28 @@ def _render(planner: _Planner, run: SyntheaRun) -> None:
     messages: list[_Message] = []
     entries: list[tuple[dict[str, Any], _Message, _Message, str]] = []
     visits: dict[str, _Message] = {}
-    for t, accession, _, orm, oru in rendered:
-        s = t.study
+    for r in rendered:
+        t, s = r.timed, r.timed.study
         if s.visit_key not in visits:
             event = INPATIENT_EVENT if s.patient_class in _INPATIENT else "ADT^A04"
             at = visit_at[s.visit_key]
             adt = _Message(at, 0, t.seq, event, writer.adt(s, event, at))
             visits[s.visit_key] = adt
             messages.append(adt)
-        messages += [orm, oru]
+        messages += [r.orm, r.oru]
         entry = {
             "source": s.source,
-            "imaging_study": s.ref,
+            "imaging_study": s.label,
             "study_uid": s.study_uid,
             "mrn": s.mrn.value,
-            "accession": accession,
+            "mrn_system": s.mrn.system,
+            "accession": r.accession,
             "visit": s.visit,
             "modality": s.modality,
             "report_status": s.report_status,
             "report_text": "source" if s.report_lines else "generated",
         }
-        entries.append((entry, orm, oru, s.visit_key))
+        entries.append((entry, r.orm, r.oru, s.visit_key))
 
     messages.sort(key=lambda m: (m.at, m.rank, m.seq))
     names: dict[int, str] = {}
@@ -805,7 +938,7 @@ def _render(planner: _Planner, run: SyntheaRun) -> None:
         entry["order_file"] = names[id(orm)]
         entry["report_file"] = names[id(oru)]
         studies.append(entry)
-    run.skipped = planner.skipped
+    run.skipped = [skip for _, skip in sorted(planner.skipped, key=lambda p: p[0])]
     run.index = {
         "generator": GENERATOR,
         "hospital": hospital.hospital_id,
@@ -815,7 +948,7 @@ def _render(planner: _Planner, run: SyntheaRun) -> None:
         "studies": studies,
         "skipped": [
             {"source": k.source, "imaging_study": k.imaging_study, "reason": k.reason}
-            for k in planner.skipped
+            for k in run.skipped
         ],
     }
     run.files[INDEX_NAME] = (json.dumps(run.index, indent=2, sort_keys=True) + "\n").encode()
@@ -830,9 +963,21 @@ def _plain(value: str) -> bool:
     )
 
 
+def _authority_reads_back(authority: str) -> bool:
+    """The direct listener reads PID-3.4 unescaped and splits it on ``&``
+    (the subcomponent separator), and edge spaces do not survive, so such
+    an authority never finds its MRN system again."""
+    return (
+        "&" not in authority
+        and authority == authority.strip()
+        and not any(unicodedata.category(ch) == "Cc" for ch in authority)
+    )
+
+
 def check_profile(hospital: HospitalConfig) -> None:
     """The profile can receive what this writes: the three message types,
-    MSH-11 T in direct mode, and an MSH-4 and MSH-12 with no separator."""
+    MSH-11 T in direct mode, an MSH-4 and MSH-12 with no separator, and
+    MRN authorities the direct listener reads back from PID-3.4."""
     missing = [t for t in NEEDED_TYPES if t not in hospital.expected_message_types]
     if missing:
         raise UsageError(
@@ -851,13 +996,44 @@ def check_profile(hospital: HospitalConfig) -> None:
             f"profile {hospital.hospital_id}: the first facility code or hl7_version holds"
             " an HL7 separator; it cannot go into MSH."
         )
+    if not all(_authority_reads_back(a) for a, _ in hospital.fhir.mrn_by_authority):
+        raise UsageError(
+            f"profile {hospital.hospital_id}: an mrn_by_authority authority holds '&', a"
+            " control character or edge spaces; the direct listener would not read it back"
+            " from PID-3.4.",
+            hint="Rename that authority in the profile.",
+        )
+
+
+def _check_out_folder(out: Path) -> None:
+    """``--out`` is missing, or an empty real folder (not a link or a
+    junction, which a rename would replace or follow)."""
+    if _is_link(out):
+        raise UsageError(
+            "--out is a link; from-synthea writes only into a new or empty real folder.",
+            hint="Pick a new folder.",
+        )
+    if out.exists() and not out.is_dir():
+        raise UsageError("--out exists and is not a folder.", hint="Pick a new folder.")
+    if out.is_dir() and any(out.iterdir()):
+        raise UsageError(
+            "--out is not empty; from-synthea never mixes two runs.", hint="Pick a new folder."
+        )
 
 
 def check_out(path: Path, out: Path) -> None:
-    """``--out`` must not be inside PATH: the next run would read
-    ``index.json`` as a Bundle."""
-    if path.is_dir() and out.resolve().is_relative_to(path.resolve()):
-        raise UsageError(f"--out {out} is inside {path}.", hint="Pick a folder outside PATH.")
+    """Before any Bundle is read: ``--out`` must not be inside PATH (the
+    next run would read ``index.json`` as a Bundle), with links and
+    junctions resolved first, and must be a new or empty real folder.
+    Neither path is named: either can carry a patient's name."""
+    if path.is_dir():
+        target, root = out.resolve(), path.resolve()
+        if target == root or target.is_relative_to(root):
+            raise UsageError(
+                "--out is inside PATH; the next run would read its index.json as a Bundle.",
+                hint="Pick a folder outside PATH.",
+            )
+    _check_out_folder(out)
 
 
 def generate_from_synthea(path: Path, hospital: HospitalConfig, *, seed: int) -> SyntheaRun:
@@ -868,29 +1044,75 @@ def generate_from_synthea(path: Path, hospital: HospitalConfig, *, seed: int) ->
     run = SyntheaRun(hospital_id=hospital.hospital_id, seed=seed)
     for n, file in enumerate(files, start=1):
         source = source_name(n)
-        planner.read(load_bundle(file, source), source)
+        planner.read(load_bundle(file, source), source, n)
         run.bundles += 1
     if planner.total == 0:
-        raise UsageError(f"no ImagingStudy in the Bundles under {path}; nothing to write.")
+        raise UsageError("no ImagingStudy in the Bundles under PATH; nothing to write.")
     run.studies = planner.total
     _render(planner, run)
     return run
 
 
+STAGE_PREFIX = ".from-synthea-"
+
+
+def _changed_meanwhile() -> UsageError:
+    return UsageError(
+        "--out was created or changed while writing; nothing was written.",
+        hint="Pick a new folder.",
+    )
+
+
+def _move_into(stage: Path, out: Path, names: list[str]) -> None:
+    """Move the staged files into an existing empty ``out``, never over a
+    file that is there. On a failure the files already moved go back to the
+    stage, so ``out`` is left as it was."""
+    moved: list[str] = []
+    try:
+        for name in names:
+            if os.path.lexists(out / name):
+                raise _changed_meanwhile()
+            os.rename(stage / name, out / name)  # Windows refuses an existing target
+            moved.append(name)
+    except BaseException:
+        for name in reversed(moved):
+            os.rename(out / name, stage / name)
+        raise
+
+
 def write_run(run: SyntheaRun, out: Path) -> None:
-    """Write the run into ``out``, which must be missing or empty. Files
-    are created exclusively, never replaced."""
-    if out.exists() and not out.is_dir():
-        raise UsageError(f"--out {out} exists and is not a folder.")
-    if out.is_dir() and any(out.iterdir()):
-        raise UsageError(
-            f"--out {out} is not empty; from-synthea never mixes two runs.",
-            hint="Pick a new folder.",
-        )
-    out.mkdir(parents=True, exist_ok=True)
-    for name, data in run.files.items():
-        with open(out / name, "xb") as handle:
-            handle.write(data)
+    """Write the run to ``out``: a new folder, or an empty real one.
+
+    Every file is first written, created exclusively, into a new folder
+    that ``tempfile.mkdtemp`` makes beside ``out`` (private to you: mode
+    0700, files 0600, on Linux and macOS). When all are written, a missing
+    ``out`` is that folder renamed in one step; an existing empty ``out``
+    gets the files moved in. A failure at any point removes the staged
+    files and folder through ``demofiles.remove_owned`` (the one deleting
+    code in hl7bridge), so no partial output is left, and files another
+    writer put in ``out`` meanwhile are never touched."""
+    _check_out_folder(out)
+    parent = out.absolute().parent
+    parent.mkdir(parents=True, exist_ok=True)
+    existing = out.is_dir()
+    owned = OwnedFiles(Path(tempfile.mkdtemp(prefix=STAGE_PREFIX, dir=parent)), temporary=True)
+    published = False
+    try:
+        for name, data in run.files.items():
+            owned.write_bytes(owned.root / name, data, stamp=False)
+        if existing:
+            _move_into(owned.root, out, list(run.files))
+        else:
+            try:
+                os.rename(owned.root, out)
+            except OSError:
+                if os.path.lexists(out):
+                    raise _changed_meanwhile() from None
+                raise
+            published = True
+    finally:
+        if not published:
+            remove_owned(owned)  # an emptied stage after a move, or a failed run
 
 
 __all__ = [
@@ -901,6 +1123,7 @@ __all__ = [
     "MAX_REPORT_LINES",
     "MAX_REPORT_TEXT_BYTES",
     "MAX_STUDIES",
+    "STAGE_PREFIX",
     "Skip",
     "SyntheaRun",
     "bundle_files",

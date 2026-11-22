@@ -11,8 +11,10 @@ from __future__ import annotations
 import base64
 import copy
 import json
+import os
 import shutil
 import socket
+import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -20,9 +22,11 @@ import pytest
 
 from hl7bridge import cli
 from hl7bridge.config import ALLOWED_ACCESSION_FIELDS, HospitalRegistry
+from hl7bridge.demofiles import OwnedFiles
 from hl7bridge.errors import UsageError
 from hl7bridge.fhir.client import HapiClient
 from hl7bridge.fhir.runscope import RunScope
+from hl7bridge.hl7time import parse_hl7_ts
 from hl7bridge.ingest import IngestPipeline
 from hl7bridge.ingest.direct import DirectHandler, DirectLog
 from hl7bridge.ingest.parser import get_field, get_message_type, parse_hl7
@@ -76,12 +80,16 @@ def _profile_text(
     version: str = "2.5.1",
     offset: bool = True,
     types: str = "[ADT^A01, ADT^A04, ADT^A08, ORM^O01, ORU^R01]",
+    timezone: str = "America/New_York",
+    facility: str = "SYNLAB",
+    by_authority: str = "",
 ) -> str:
+    authorities = f"\n    mrn_by_authority: {by_authority}" if by_authority else ""
     return f"""hospital_id: SYNLAB
 display_name: Synthea lab
-facility_codes: [SYNLAB]
+facility_codes: [{facility}]
 accession_field: {accession_field}
-timezone: America/New_York
+timezone: {timezone}
 hl7_version: "{version}"
 timestamps_include_offset: {"true" if offset else "false"}
 expected_message_types: {types}
@@ -92,7 +100,7 @@ fhir:
     accession: urn:test:acc
     placer: urn:test:placer
     visit: urn:test:visit
-    observation: urn:test:obs
+    observation: urn:test:obs{authorities}
   tag: {{system: {TAG[0]}, code: {TAG[1]}}}
 """
 
@@ -347,6 +355,27 @@ def test_the_seed_moves_times_and_text_but_never_keys(hospital):
     b_ids = {get_field(parse_hl7(t), "MSH-10") for _, t in _messages(b)}
     assert len(a_ids) == len(_messages(a)) and not a_ids & b_ids
 
+    def seeded(run):
+        """Per study: (exam time, order time, report time, report text)."""
+        values = {}
+        for s in run.index["studies"]:
+            orm = parse_hl7(run.files[s["order_file"]].decode())
+            oru_text = run.files[s["report_file"]].decode()
+            oru = parse_hl7(oru_text)
+            obx = [seg for seg in oru_text.split("\r") if seg.startswith("OBX|")]
+            values[s["accession"]] = (
+                get_field(oru, "OBR-7"),
+                get_field(orm, "ORC-9"),
+                get_field(oru, "OBR-22"),
+                obx,
+            )
+        return values
+
+    sa, sb = seeded(a), seeded(b)
+    assert [v[0] for v in sa.values()] == [v[0] for v in sb.values()]  # exams never move
+    for n in (1, 2, 3):  # order time, report time and generated text each move somewhere
+        assert any(sa[k][n] != sb[k][n] for k in sa), n
+
 
 def test_adding_a_patient_changes_no_other_patients_messages(tmp_path, hospital):
     small = generate_from_synthea(
@@ -448,7 +477,8 @@ def test_a_patient_outside_the_profiles_mrn_systems_is_refused_by_file(tmp_path)
 
 
 @pytest.mark.parametrize(
-    "born", ["05/01/1990", "1990", "1990-05", "2023-02-31", "0999-01-01", 19900105]
+    "born",
+    ["05/01/1990", "1990", "1990-05", "2023-02-31", "0999-01-01", 19900105, None, 0, False, ""],
 )
 def test_a_birth_date_pid7_cannot_hold_skips_the_patient(tmp_path, hospital, born):
     bundle = _load("qqfake_charlie.json")
@@ -566,6 +596,18 @@ def _linked_report(**fields) -> dict:
             [_linked_report(presentedForm=[{"contentType": "text/plain", "data": "@@@"}])],
             SKIP_REPORT_TEXT,
         ),
+        (
+            [_linked_report(presentedForm=[{"contentType": "text/plain", "data": 12345}])],
+            SKIP_REPORT_TEXT,
+        ),
+        (
+            [_linked_report(presentedForm=[{"contentType": "text/plain", "data": ["eA=="]}])],
+            SKIP_REPORT_TEXT,
+        ),
+        (
+            [_linked_report(presentedForm=[{"contentType": "text/plain", "data": {"a": 1}}])],
+            SKIP_REPORT_TEXT,
+        ),
         ([_linked_report(issued="2026-07-19T22:00:00-04:00")], SKIP_ORDER),
         ([_linked_report(issued="2026-07-19")], SKIP_TIME),
     ],
@@ -675,10 +717,7 @@ def test_the_documented_error_lines(tmp_path, registry, capsys):
     (tmp_path / "msgs" / "old.hl7").write_text("x", encoding="utf-8")
     args = ["from-synthea", str(FIXTURES), "--hospital", "SYNLAB", "--out", str(tmp_path / "msgs")]
     assert cli.main([*args, *config]) == 2
-    out = tmp_path / "msgs"
-    expected = (
-        f"error: --out {out} is not empty; from-synthea never mixes two runs. Pick a new folder."
-    )
+    expected = "error: --out is not empty; from-synthea never mixes two runs. Pick a new folder."
     assert expected in capsys.readouterr().err
     path = _write(tmp_path / "in", "a.json", {"resourceType": "Patient"})
     args = ["from-synthea", str(path), "--hospital", "SYNLAB", "--out", str(tmp_path / "new")]
@@ -767,6 +806,10 @@ def test_a_profile_that_refuses_t_or_holds_a_separator_is_refused(tmp_path):
     (folder / "lab.yaml").write_text(text, encoding="utf-8")
     hospital = HospitalRegistry.load_dir(folder).by_id["SYNLAB"]
     _usage(FIXTURES, hospital, "holds an HL7 separator; it cannot go into MSH")
+    text = _profile_text(version="2.5&1")
+    (folder / "lab.yaml").write_text(text, encoding="utf-8")
+    hospital = HospitalRegistry.load_dir(folder).by_id["SYNLAB"]
+    _usage(FIXTURES, hospital, "holds an HL7 separator; it cannot go into MSH")
 
 
 def test_a_message_over_the_cap_skips_its_study(monkeypatch, hospital):
@@ -817,3 +860,375 @@ def test_a_study_with_no_id_and_no_full_url_is_skipped(tmp_path, hospital):
     bundle = _load("qqfake_charlie.json")
     _resource(bundle, "ImagingStudy").pop("id")
     assert _skips(tmp_path, hospital, bundle) == [SKIP_NO_ID]
+
+
+# -- second review round (Nov 22): each test failed before its fix ------- ---------------
+
+OTHER = "00000000-5e1d-4a00-8000-000000000009"
+OTHER_MRN_SYSTEM = "urn:test:other-mrn"
+SECRET = "ZZZSECRET_Person_Name"
+
+
+def _direct(tmp_path: Path, registry, run, patients: list[dict]) -> tuple[FakeFhir, list]:
+    """Every message of ``run`` through the direct listener, the patients
+    loaded first: (server, [(file name, ACK code)])."""
+    server = FakeFhir()
+    for n, patient in enumerate(patients, start=1):
+        server._write("Patient", f"p{n}", {k: v for k, v in patient.items() if k != "id"})
+    acks = []
+    with HapiClient(BASE, transport=server.transport()) as client:
+        handler = DirectHandler(
+            registry,
+            client,
+            RunScope("lab-a", TAG),
+            DirectLog(tmp_path / f"d{len(list(tmp_path.glob('d*.db')))}.db"),
+            clock=lambda: NOW,
+        )
+        for name, text in _messages(run):
+            ack = handler.handle_bytes(text.encode())
+            acks.append((name, ack.split("\rMSA|")[1].split("|")[0]))
+    return server, acks
+
+
+def _dir_link(link: Path, target: Path) -> None:
+    """A junction on Windows (no privilege needed), a symlink elsewhere."""
+    if os.name == "nt":
+        subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link), str(target)], check=True, capture_output=True
+        )
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
+def _with_other_patient(bundle: dict) -> dict:
+    other = copy.deepcopy(_resource(bundle, "Patient"))
+    other["id"] = OTHER
+    other["identifier"][1]["value"] = OTHER
+    other["name"] = [{"family": "QQOTHERPERSON", "given": ["Zed"]}]
+    bundle["entry"].append({"fullUrl": f"urn:uuid:{OTHER}", "resource": other})
+    return bundle
+
+
+@pytest.mark.parametrize("kind", ["Encounter", "ServiceRequest", "DiagnosticReport"])
+def test_a_linked_resource_of_another_patient_is_never_used(tmp_path, hospital, kind):
+    bundle = _with_other_patient(_load("zzztest_alpha.json"))
+    if kind == "DiagnosticReport":
+        bundle["entry"].append({"resource": _linked_report(conclusion="QQOTHERPERSON read")})
+        target = bundle["entry"][-1]["resource"]
+    elif kind == "Encounter":
+        target = _resource(bundle, "Encounter", 1)  # the CT study's emergency visit
+    else:
+        target = _resource(bundle, "ServiceRequest")
+    target["subject"] = {"reference": f"urn:uuid:{OTHER}"}
+    run = generate_from_synthea(_write(tmp_path / "in", "a.json", bundle), hospital, seed=42)
+    assert CT_STUDY not in {s["imaging_study"] for s in run.index["studies"]}
+    assert [(k.imaging_study, k.reason) for k in run.skipped] == [
+        (CT_STUDY, synthea.SKIP_OTHER_PATIENT)
+    ]
+
+
+def test_a_linked_resource_naming_the_same_patient_another_way_is_used(tmp_path, hospital):
+    bundle = _load("zzztest_alpha.json")
+    _resource(bundle, "ServiceRequest")["subject"] = {"reference": f"Patient/{ALPHA}"}
+    run = generate_from_synthea(_write(tmp_path / "in", "a.json", bundle), hospital, seed=42)
+    assert run.skipped == [] and len(run.index["studies"]) == 2
+
+
+def test_the_same_mrn_under_two_systems_is_two_patients(tmp_path):
+    registry = _registry(tmp_path, by_authority=f"{{OTHERHOSP: {OTHER_MRN_SYSTEM}}}")
+    first = _load("qqfake_charlie.json")
+    second = copy.deepcopy(first)
+    _resource(second, "Patient")["identifier"][1]["system"] = OTHER_MRN_SYSTEM
+    _resource(second, "Patient")["name"][0]["family"] = "QQSECOND"
+    folder = tmp_path / "in"
+    _write(folder, "a.json", first)
+    _write(folder, "b.json", second)
+    run = generate_from_synthea(folder, registry.by_id["SYNLAB"], seed=42)
+    assert run.skipped == []
+    a, b = run.index["studies"]
+    assert a["mrn"] == b["mrn"] and a["mrn_system"] != b["mrn_system"]
+    assert a["accession"] != b["accession"] and a["visit"] != b["visit"]
+    assert run.counts["ADT^A04"] == 2
+
+
+def test_no_error_or_status_line_names_a_path(tmp_path, registry, capsys, monkeypatch):
+    config = ["--hospital", "SYNLAB", "--config", str(tmp_path / "profiles")]
+    folder = tmp_path / SECRET
+    folder.mkdir()
+    full = tmp_path / f"full{SECRET}"
+    full.mkdir()
+    (full / "x").write_text("x", encoding="utf-8")
+    a_file = tmp_path / f"file{SECRET}"
+    a_file.write_text("x", encoding="utf-8")
+    refused = [
+        [str(folder / f"{SECRET}.json"), "--out", str(tmp_path / f"o1{SECRET}")],  # missing
+        [str(folder), "--out", str(tmp_path / f"o2{SECRET}")],  # an empty folder
+        [str(FIXTURES), "--out", str(full)],  # --out not empty
+        [str(FIXTURES), "--out", str(a_file)],  # --out a file
+    ]
+    for args in refused:
+        assert cli.main(["from-synthea", *args, *config]) == 2, args
+    shutil.copy(FIXTURES / "hospitalInformation1700000000000.json", folder / f"{SECRET}.json")
+    for args in (
+        [str(folder), "--out", str(tmp_path / f"o3{SECRET}")],  # no ImagingStudy
+        [str(folder), "--out", str(folder / "out")],  # --out inside PATH
+    ):
+        assert cli.main(["from-synthea", *args, *config]) == 2, args
+    monkeypatch.setattr(synthea, "MAX_FILES", 0)
+    assert cli.main(["from-synthea", str(folder), "--out", str(tmp_path / "o4"), *config]) == 2
+    monkeypatch.setattr(synthea, "MAX_FILES", 20_000)
+    good = [str(FIXTURES / "qqfake_charlie.json"), "--out", str(tmp_path / f"good{SECRET}")]
+    assert cli.main(["from-synthea", *good, *config]) == 0
+    captured = capsys.readouterr()
+    assert captured.err.count("error: ") == 7
+    assert SECRET not in captured.out + captured.err
+
+
+def test_the_index_names_no_full_url_or_free_text_id(tmp_path, hospital):
+    bundle = _load("zzztest_alpha.json")
+    cr, ct = _cr(bundle), _ct(bundle)
+    cr.pop("id")
+    next(e for e in bundle["entry"] if e["resource"] is cr)["fullUrl"] = f"file:///s/{SECRET}.json"
+    ct["id"] = f"{SECRET}-study"
+    bad = copy.deepcopy(ct)
+    bad["id"] = f"{SECRET}-bad"
+    bad["started"] = "2026-01-01"
+    bundle["entry"].append({"resource": bad})
+    run = generate_from_synthea(_write(tmp_path / "in", "a.json", bundle), hospital, seed=42)
+    assert len(run.index["studies"]) == 2 and len(run.index["skipped"]) == 1
+    assert SECRET not in run.files[INDEX_NAME].decode()
+    labels = [s["imaging_study"] for s in run.index["studies"]]
+    labels += [k["imaging_study"] for k in run.index["skipped"]]
+    assert len(set(labels)) == 3
+
+
+@pytest.mark.parametrize("field", ALLOWED_ACCESSION_FIELDS)
+def test_orc_and_obr_carry_the_same_placer_and_filler_numbers(tmp_path, field):
+    registry = _registry(tmp_path, accession_field=field)
+    run = generate_from_synthea(FIXTURES, registry.by_id["SYNLAB"], seed=42)
+    for study in run.index["studies"]:
+        for kind in ("order_file", "report_file"):
+            msg = parse_hl7(run.files[study[kind]].decode())
+            assert get_field(msg, "ORC-2") == get_field(msg, "OBR-2") != ""
+            assert get_field(msg, "ORC-3") == get_field(msg, "OBR-3")
+            assert get_field(msg, field) == study["accession"]
+
+
+@pytest.mark.parametrize("field", ALLOWED_ACCESSION_FIELDS)
+def test_every_accession_field_gets_aa_from_the_direct_listener(tmp_path, field):
+    registry = _registry(tmp_path, accession_field=field)
+    run = generate_from_synthea(FIXTURES, registry.by_id["SYNLAB"], seed=42)
+    names = ("zzztest_alpha.json", "zzzsample_bravo.json", "qqfake_charlie.json")
+    server, acks = _direct(tmp_path, registry, run, [_resource(_load(n), "Patient") for n in names])
+    assert {code for _, code in acks} == {"AA"}
+    assert len(server.all("DiagnosticReport")) == 4
+
+
+def test_a_copy_too_large_to_write_does_not_block_a_good_copy(tmp_path, hospital):
+    folder = tmp_path / "in"
+    big = _load("qqfake_charlie.json")
+    _resource(big, "Patient")["name"][0]["family"] = "QQ" + "X" * (70 * 1024)
+    _write(folder, "a.json", big)
+    _write(folder, "b.json", _load("qqfake_charlie.json"))
+    run = generate_from_synthea(folder, hospital, seed=42)
+    assert run.counts["ORM^O01"] == 1
+    assert [(k.source, k.reason) for k in run.skipped] == [("file 1", SKIP_TOO_LARGE)]
+
+
+def test_a_copy_in_a_repeated_hour_does_not_block_a_good_copy(tmp_path):
+    plain = _registry(tmp_path, offset=False).by_id["SYNLAB"]
+    folder = tmp_path / "in"
+    early = _load("qqfake_charlie.json")
+    _resource(early, "ImagingStudy")["started"] = "2026-11-01T05:50:00+00:00"  # 01:50 EDT
+    _write(folder, "a.json", early)
+    _write(folder, "b.json", _load("qqfake_charlie.json"))
+    run = generate_from_synthea(folder, plain, seed=42)
+    assert run.counts["ORM^O01"] == 1
+    assert [(k.source, k.reason) for k in run.skipped] == [("file 1", SKIP_REPEATED_HOUR)]
+
+
+@pytest.mark.parametrize(
+    ("identifiers", "uid"),
+    [
+        (
+            [
+                {"system": "urn:local:acc", "value": "98765"},
+                {"system": "urn:ietf:rfc:3986", "value": "urn:oid:1.2.840.99.1"},
+            ],
+            "1.2.840.99.1",
+        ),
+        ([{"system": "urn:dicom:uid", "value": "urn:oid:1.2.840.99.2"}], "1.2.840.99.2"),
+        ([{"system": "urn:dicom:uid", "value": "1.2.840.99.3"}], "1.2.840.99.3"),
+        ([{"system": "urn:dicom:uid", "value": "urn:dicom:uid:1.2.840.99.4"}], "1.2.840.99.4"),
+        ([{"system": "urn:local:acc", "value": "98765"}], None),
+        ([{"system": "urn:local:acc", "value": "1.2.840.5"}], None),
+        ([{"system": "urn:dicom:uid", "value": "98765"}], None),
+        ([{"system": "urn:dicom:uid", "value": "1.02.3"}], None),
+        ([{"system": "urn:dicom:uid", "value": "1." + "2" * 70}], None),
+    ],
+)
+def test_the_study_uid_comes_only_from_a_dicom_uid_identifier(tmp_path, hospital, identifiers, uid):
+    bundle = _load("qqfake_charlie.json")
+    _resource(bundle, "ImagingStudy")["identifier"] = identifiers
+    run = generate_from_synthea(_write(tmp_path / "in", "c.json", bundle), hospital, seed=42)
+    assert run.index["studies"][0]["study_uid"] == uid
+
+
+@pytest.mark.parametrize("change", [{"facility": "OTHERLAB"}, {"version": "2.4"}])
+def test_msh10_changes_with_msh4_and_msh12(tmp_path, change):
+    a = generate_from_synthea(FIXTURES, _registry(tmp_path / "a").by_id["SYNLAB"], seed=42)
+    b = generate_from_synthea(
+        FIXTURES, _registry(tmp_path / "b", **change).by_id["SYNLAB"], seed=42
+    )
+    ids = [{get_field(parse_hl7(t), "MSH-10") for _, t in _messages(r)} for r in (a, b)]
+    assert not ids[0] & ids[1]
+
+
+@pytest.mark.parametrize(
+    "authority", ["ST&MARY", "ST^MARY", "ST~MARY", "ST\\MARY", "ST|MARY", " ST", "ST ", "ST MARY"]
+)
+def test_an_mrn_authority_the_direct_listener_cannot_read_back_is_refused(tmp_path, authority):
+    registry = _registry(tmp_path, by_authority=f"{{{json.dumps(authority)}: {OTHER_MRN_SYSTEM}}}")
+    bundle = _load("qqfake_charlie.json")
+    patient = _resource(bundle, "Patient")
+    patient["identifier"][1]["system"] = OTHER_MRN_SYSTEM
+    path = _write(tmp_path / "in", "c.json", bundle)
+    try:
+        run = generate_from_synthea(path, registry.by_id["SYNLAB"], seed=42)
+    except UsageError as exc:
+        assert "mrn_by_authority" in str(exc)
+        return
+    _, acks = _direct(tmp_path, registry, run, [patient])
+    assert {code for _, code in acks} == {"AA"}, acks
+
+
+@pytest.mark.parametrize(("lines", "written"), [(499, True), (500, False)])
+def test_the_report_line_cap_counts_the_synthetic_footer(tmp_path, hospital, lines, written):
+    bundle = _load("zzztest_alpha.json")
+    bundle["entry"].append({"resource": _linked_report(conclusion="x\n" * lines)})
+    run = generate_from_synthea(_write(tmp_path / "in", "a.json", bundle), hospital, seed=42)
+    study = next((s for s in run.index["studies"] if s["imaging_study"] == CT_STUDY), None)
+    if study is not None:
+        oru = run.files[study["report_file"]].decode().split("\r")
+        assert sum(s.startswith("OBX|") for s in oru) <= synthea.MAX_REPORT_LINES
+    assert (study is not None) is written
+    assert [k.reason for k in run.skipped] == ([] if written else [SKIP_REPORT_TEXT])
+
+
+def test_a_local_offset_with_seconds_is_never_written_shifted(tmp_path):
+    """Before 1911 Paris kept UTC+00:09:21. HL7 offsets have no seconds."""
+    bundle = _load("qqfake_charlie.json")
+    started = "1905-06-01T10:00:00+00:00"
+    _resource(bundle, "ImagingStudy")["started"] = started
+    path = _write(tmp_path / "in", "c.json", bundle)
+    for n, offset in enumerate((True, False)):
+        paris = _registry(tmp_path / str(n), timezone="Europe/Paris", offset=offset)
+        hospital = paris.by_id["SYNLAB"]
+        run = generate_from_synthea(path, hospital, seed=42)
+        for study in run.index["studies"]:
+            oru = parse_hl7(run.files[study["report_file"]].decode())
+            exam = parse_hl7_ts(get_field(oru, "OBR-7"), default_tz=hospital.tzinfo)
+            assert exam == datetime.fromisoformat(started)
+        expected = [synthea.SKIP_OFFSET_SECONDS] if offset else []
+        assert [k.reason for k in run.skipped] == expected
+
+
+def test_a_failed_write_leaves_no_output_behind(tmp_path, hospital, monkeypatch):
+    run = generate_from_synthea(FIXTURES, hospital, seed=42)
+    real_write = OwnedFiles.write_bytes
+    calls = []
+
+    def failing_write(self, path, data, **kwargs):
+        calls.append(path)
+        if len(calls) == 3:
+            raise OSError(28, "No space left on device")
+        return real_write(self, path, data, **kwargs)
+
+    monkeypatch.setattr(OwnedFiles, "write_bytes", failing_write)
+    parent = tmp_path / "parent"
+    with pytest.raises(OSError):
+        write_run(run, parent / "out")
+    assert not parent.exists() or list(parent.iterdir()) == []
+    (parent / "empty").mkdir(parents=True, exist_ok=True)
+    calls.clear()
+    with pytest.raises(OSError):
+        write_run(run, parent / "empty")
+    assert [p.name for p in parent.iterdir()] == ["empty"]
+    assert list((parent / "empty").iterdir()) == []
+
+
+def test_an_out_created_by_another_writer_meanwhile_is_left_alone(tmp_path, hospital, monkeypatch):
+    run = generate_from_synthea(FIXTURES, hospital, seed=42)
+    target = tmp_path / "unset"
+    real_write = OwnedFiles.write_bytes
+
+    def racing_write(self, path, data, **kwargs):
+        real_write(self, path, data, **kwargs)
+        if path.name == INDEX_NAME:  # the last file: another writer makes --out now
+            target.mkdir(exist_ok=True)
+            (target / "00001_adt_a04.hl7").write_text("theirs", encoding="utf-8")
+
+    monkeypatch.setattr(OwnedFiles, "write_bytes", racing_write)
+    for existing in (False, True):
+        target = tmp_path / f"out{existing}"
+        if existing:
+            target.mkdir()
+        with pytest.raises(UsageError, match=r"^--out was created or changed while writing"):
+            write_run(run, target)
+        assert [p.name for p in target.iterdir()] == ["00001_adt_a04.hl7"]
+        assert (target / "00001_adt_a04.hl7").read_text(encoding="utf-8") == "theirs"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["outFalse", "outTrue", "profiles"]
+
+
+def test_a_link_at_out_is_refused(tmp_path, registry, capsys):
+    link = tmp_path / "link"
+    try:
+        link.symlink_to(tmp_path / "missing", target_is_directory=True)
+    except OSError:
+        pytest.skip("this account cannot make symbolic links")
+    config = ["--hospital", "SYNLAB", "--config", str(tmp_path / "profiles")]
+    assert cli.main(["from-synthea", str(FIXTURES), "--out", str(link), *config]) == 2
+    assert "error: --out is a link" in capsys.readouterr().err
+    assert not (tmp_path / "missing").exists()
+
+
+def test_a_junction_or_link_to_an_empty_folder_at_out_is_refused(tmp_path, registry, capsys):
+    (tmp_path / "target").mkdir()
+    _dir_link(tmp_path / "via", tmp_path / "target")
+    config = ["--hospital", "SYNLAB", "--config", str(tmp_path / "profiles")]
+    assert cli.main(["from-synthea", str(FIXTURES), "--out", str(tmp_path / "via"), *config]) == 2
+    assert "error: --out is a link" in capsys.readouterr().err
+    assert list((tmp_path / "target").iterdir()) == []
+
+
+def test_a_full_out_is_refused_before_any_bundle_is_read(tmp_path, registry, capsys):
+    folder = tmp_path / "in"
+    folder.mkdir()
+    (folder / "a.json").write_bytes(b"{")
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "old.hl7").write_text("x", encoding="utf-8")
+    config = ["--hospital", "SYNLAB", "--config", str(tmp_path / "profiles")]
+    assert cli.main(["from-synthea", str(folder), "--out", str(out), *config]) == 2
+    assert "error: --out is not empty" in capsys.readouterr().err
+
+
+def test_a_linked_folder_inside_path_is_not_read(tmp_path, hospital):
+    folder = _bundles(tmp_path, "qqfake_charlie.json")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    shutil.copy(FIXTURES / "zzztest_alpha.json", outside / "a.json")
+    _dir_link(folder / "linked", outside)
+    run = generate_from_synthea(folder, hospital, seed=42)
+    assert run.bundles == 1
+    write_run(run, outside / "out")  # check_out passes: outside is not inside PATH
+    assert generate_from_synthea(folder, hospital, seed=42).bundles == 1
+
+
+def test_out_through_a_link_into_path_or_at_path_is_refused(tmp_path):
+    folder = _bundles(tmp_path, "qqfake_charlie.json")
+    (folder / "sub").mkdir()
+    _dir_link(tmp_path / "via", folder / "sub")
+    for out in (tmp_path / "via" / "out", folder, folder / "x" / ".." / "y", folder / "." / "z"):
+        with pytest.raises(UsageError, match=r"^--out is inside PATH"):
+            synthea.check_out(folder, out)
