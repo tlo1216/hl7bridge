@@ -38,6 +38,7 @@ from hl7bridge.synth.synthea import (
     SKIP_DUPLICATE,
     SKIP_INPATIENT,
     SKIP_MODALITY,
+    SKIP_NO_ID,
     SKIP_NO_PATIENT,
     SKIP_ORDER,
     SKIP_PATIENT_SHAPE,
@@ -523,6 +524,10 @@ SKIP_CASES = {
     ),
     "year 1": (lambda b: _cr(b).update(started="0001-01-01T00:05:00+00:00"), SKIP_STARTED),
     "year 9999": (lambda b: _cr(b).update(started="9999-12-31T23:59:00+00:00"), SKIP_STARTED),
+    "code with control characters": (
+        lambda b: _cr(b)["procedureCode"][0]["coding"][0].update(code="A\x00\x00B"),
+        SKIP_CODE,
+    ),
     "code with two spaces": (
         lambda b: _cr(b)["procedureCode"][0]["coding"][0].update(code="39  9208008"),
         SKIP_CODE,
@@ -806,3 +811,9 @@ def test_a_changed_message_gets_a_new_control_id(tmp_path, hospital):
     ids = [{get_field(parse_hl7(t), "MSH-10") for _, t in _messages(r)} for r in (before, after)]
     assert not ids[0] & ids[1]
     assert before.index["studies"][0]["accession"] == after.index["studies"][0]["accession"]
+
+
+def test_a_study_with_no_id_and_no_full_url_is_skipped(tmp_path, hospital):
+    bundle = _load("qqfake_charlie.json")
+    _resource(bundle, "ImagingStudy").pop("id")
+    assert _skips(tmp_path, hospital, bundle) == [SKIP_NO_ID]

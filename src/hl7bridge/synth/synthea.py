@@ -62,6 +62,7 @@ YEARS = (1900, 2100)  # times outside are refused: no year below 1000 on any OS
 BIRTH_YEARS = (1800, 2100)
 
 SKIP_NO_PATIENT = "the ImagingStudy names no Patient in its Bundle"
+SKIP_NO_ID = "the ImagingStudy has no id and no fullUrl to key it on"
 SKIP_PATIENT_SHAPE = "the Patient's identifier, name or gender is not in FHIR shape"
 SKIP_BIRTH_DATE = "the Patient's birthDate is not a full date from 1800 to 2100"
 SKIP_UNSAFE_MRN = "the Patient's MRN is padded or holds a character a FHIR search key cannot"
@@ -325,7 +326,10 @@ def _procedure(concept: Any, modality: str) -> tuple[str, str, str]:
     raw_code = coding.get("code")
     code = escape(raw_code) if raw_code is not None else ""
     if raw_code is not None and not (
-        isinstance(raw_code, str) and _FHIR_CODE.fullmatch(raw_code) and code
+        isinstance(raw_code, str)
+        and _FHIR_CODE.fullmatch(raw_code)
+        and _FHIR_CODE.fullmatch(code)
+        and not any(unicodedata.category(ch) == "Cc" for ch in raw_code)
     ):
         raise _StudySkipped(SKIP_CODE)
     text = escape(coding.get("display") or _obj(concept).get("text") or "")
@@ -455,6 +459,9 @@ class _Planner:
                 )
             rid = _str(study.get("id"))
             ref = f"ImagingStudy/{rid}" if rid else full_url or f"{source} entry {n + 1}"
+            if not (rid or full_url):  # keys would move with the file's position
+                self.skipped.append(Skip(source, ref, SKIP_NO_ID))
+                continue
             try:
                 planned = self._plan(refs, reports, study, source, ref)
             except _StudySkipped as skip:
@@ -734,10 +741,28 @@ def _render(planner: _Planner, run: SyntheaRun) -> None:
     hospital = planner.hospital
     writer = _Writer(hospital, planner.seed)
     timed = _time(planner, writer)
-    # A visit's ADT comes before every order in it: the earliest of the
-    # encounter start and the order times of all its studies.
-    visit_at: dict[str, datetime] = {}
+
+    def too_large(*texts: str) -> bool:
+        return any(len(text.encode("utf-8")) > MAX_MESSAGE_BYTES for text in texts)
+
+    # Orders and reports first, so a study skipped for size gives no ADT time.
+    rendered: list[tuple[_Timed, str, str, _Message, _Message]] = []
     for t in timed:
+        s = t.study
+        accession = "A" + _hash("accession", s.mrn.value, s.ref)[:15]
+        placer = "P" + _hash("placer", s.mrn.value, s.ref)[:15]
+        orm_text = writer.orm(s, accession, placer, t.order_at)
+        oru_text = writer.oru(s, accession, placer, t.report_at, t.lines)
+        if too_large(orm_text, oru_text, writer.adt(s, "ADT^A04", t.order_at)):
+            planner.skipped.append(Skip(s.source, s.ref, SKIP_TOO_LARGE))
+            continue
+        orm = _Message(t.order_at, 1, t.seq, "ORM^O01", orm_text)
+        oru = _Message(t.report_at, 2, t.seq, "ORU^R01", oru_text)
+        rendered.append((t, accession, placer, orm, oru))
+    # A visit's ADT comes before every order in it: the earliest of the
+    # encounter start and the order times of all its written studies.
+    visit_at: dict[str, datetime] = {}
+    for t, *_ in rendered:
         first = min(x for x in (t.study.encounter_start, t.order_at) if x is not None)
         key = t.study.visit_key
         visit_at[key] = min(visit_at.get(key, first), first)
@@ -745,24 +770,12 @@ def _render(planner: _Planner, run: SyntheaRun) -> None:
     messages: list[_Message] = []
     entries: list[tuple[dict[str, Any], _Message, _Message, str]] = []
     visits: dict[str, _Message] = {}
-    for t in timed:
+    for t, accession, _, orm, oru in rendered:
         s = t.study
-        accession = "A" + _hash("accession", s.mrn.value, s.ref)[:15]
-        placer = "P" + _hash("placer", s.mrn.value, s.ref)[:15]
-        orm = _Message(
-            t.order_at, 1, t.seq, "ORM^O01", writer.orm(s, accession, placer, t.order_at)
-        )
-        oru_text = writer.oru(s, accession, placer, t.report_at, t.lines)
-        oru = _Message(t.report_at, 2, t.seq, "ORU^R01", oru_text)
-        adt = visits.get(s.visit_key)
-        if adt is None:
+        if s.visit_key not in visits:
             event = INPATIENT_EVENT if s.patient_class in _INPATIENT else "ADT^A04"
             at = visit_at[s.visit_key]
             adt = _Message(at, 0, t.seq, event, writer.adt(s, event, at))
-        if any(len(m.text.encode("utf-8")) > MAX_MESSAGE_BYTES for m in (adt, orm, oru)):
-            planner.skipped.append(Skip(s.source, s.ref, SKIP_TOO_LARGE))
-            continue
-        if s.visit_key not in visits:
             visits[s.visit_key] = adt
             messages.append(adt)
         messages += [orm, oru]
