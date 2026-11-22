@@ -15,6 +15,7 @@
 | Messages | `send [PATH]` | Send a file, a folder or stdin (`-`) over MLLP, one frame per message, and show the ACKs; `--repeat N`, `--rate PER_SECOND`, `--expect CODE` |
 | Messages | `replay` | Resend quarantined (default) or stored (`--from store`) messages, oldest first, byte for byte and each distinct one once; reads a version 2 or 3 store; `--only-reason`, `--since`, `--hospital`, `--limit`, `--dry-run` |
 | Messages | `synth --out DIR` | Generate a synthetic day with a defect manifest |
+| Messages | `from-synthea PATH --hospital ID --out DIR` | Write radiology ADT, ORM and ORU messages for every ImagingStudy in Synthea FHIR Bundles, offline, plus `index.json`; `--seed N` |
 | Listener | `listen` | Run the MLLP listener into the store (`--tls-cert`, `--tls-key`, `--tls-ca` for TLS); `--target fhir` writes each message to a FHIR server as one transaction and ACKs after the commit (see below) |
 | Reports | `reconcile` | Orders versus imaging studies |
 | Reports | `ack-report` | Delivery status of outbound reports |
@@ -245,6 +246,48 @@ are never overwritten.
 `--report 456` writes one ORU^R01 for a DiagnosticReport and its
 Observations instead.
 
+## Radiology messages from Synthea: `from-synthea`
+
+`hl7bridge from-synthea synthea/output/fhir --hospital WINTEHR --out msgs`
+reads Synthea FHIR R4 Bundles (one file, or every `*.json` under a folder)
+and writes the feed a radiology system would send for each ImagingStudy:
+an `ADT^A04` once per encounter (`ADT^A01` for an inpatient encounter,
+when the profile expects it), an `ORM^O01` new order and an `ORU^R01`
+report. It reads nothing over the network and never looks at the clock:
+the same Bundles, `--seed` and profile give the same bytes.
+
+- PID follows the `from-fhir` rules: the MRN only from an identifier under
+  the profile's `mrn` system or one `mrn_by_authority` maps (Synthea's MR
+  identifier uses `http://hospital.smarthealthit.org`). A Patient with
+  neither, or a `birthDate` that is not a FHIR date, stops the run with the
+  file name.
+- The order code, priority and order time come from a ServiceRequest the
+  study's `basedOn` names, else the study's `procedureCode`. The report text
+  and status come from a DiagnosticReport whose `imagingStudy` names the
+  study (or whose `basedOn` names its ServiceRequest); without one the
+  report is a short normal-study text ending in a line that says it is
+  synthetic. Synthea's clinical-note reports are never used.
+- Accession, placer and visit numbers are 16-character hashes of the MRN
+  and the source resource; the seed changes only times, report lines and
+  MSH-10. A study with no Encounter is its own outpatient visit.
+- Files are numbered in feed order (`00001_adt_a04.hl7`, ...), so
+  `hl7bridge send msgs` replays them in order. `index.json` lists each
+  study's source file, ImagingStudy, study UID, MRN, accession, visit and
+  files, and each skipped study with its reason; it holds no names or
+  birth dates.
+- `--out` must be new or empty, and everything is checked before the first
+  file is written. A study that cannot be written (no modality, a time with
+  no UTC offset, times out of order, a report status with no ORU
+  result status P, F or C, and so on) is skipped and listed; the
+  rest is written and the command exits 1.
+- Limits: 64 MiB per Bundle file, 20,000 files and 10,000 studies per run,
+  32 KiB of report text per study.
+
+For a teaching lab, run it on the lab's own Synthea export with the lab
+profile, then `hl7bridge send msgs` to `listen --target fhir`: the patients
+already exist on the server, so each study becomes an Encounter,
+ServiceRequest and DiagnosticReport under the run tag.
+
 ## Mapping hooks
 
 `--mapping-module FILE` (on `listen --target fhir` and `to-fhir`) loads a
@@ -393,6 +436,8 @@ could do that print only their class name.
 | `to-fhir --post` with no server | `error: to-fhir --post writes to a FHIR server, so it needs one named. Pass --fhir-base URL or set HL7BRIDGE_FHIR_BASE.` |
 | Bundle not fully committed | `error: FHIR server returned 200 for /fhir: entry 4 was not committed` (also for an answer that is not a `transaction-response`, or has the wrong number of entries; exit 1, and later Bundles are not sent) |
 | Replay filter | `error: --only-reason applies to --from quarantine only.` and `error: --only-reason takes one of hl7bridge's quarantine reason codes. Known: ...` |
+| `from-synthea --out` not empty | `error: --out msgs is not empty; from-synthea never mixes two runs. Pick a new folder.` |
+| `from-synthea`, a file that is not a Bundle | `error: a.json is not a FHIR Bundle. Point PATH at output/fhir.` |
 | File system error | `error: FileNotFoundError: No such file or directory. Check the paths you passed.` (exit 2; the file name is not printed, since it can be a name read from a folder) |
 
 Each row has a test on its text in `tests/unit/test_cli.py`,
