@@ -92,7 +92,7 @@ from .scaffold import DEFAULT_FOLDER, init_folder
 from .store import connect, message_counts, quarantine_summary, utc_iso
 from .store.db import inspect_db, schema_mismatch_message
 from .synth import generate, verify_manifest
-from .synth.synthea import INDEX_NAME, generate_from_synthea, write_run
+from .synth.synthea import INDEX_NAME, check_out, generate_from_synthea, write_run
 from .tat import render_tat_text, tat_report
 from .v2fhir import MappedMessage, bundle_json, hooks, json_text, message_to_bundle
 
@@ -1042,6 +1042,7 @@ def cmd_from_synthea(args: argparse.Namespace) -> int:
     out = Path(args.out)
     if out.exists() and not out.is_dir():
         raise UsageError(f"--out {out} exists and is not a folder.")
+    check_out(Path(args.path), out)
     run = generate_from_synthea(Path(args.path), hospital, seed=args.seed)
     write_run(run, out)
     written = sum(run.counts.values())

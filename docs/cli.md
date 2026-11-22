@@ -259,8 +259,11 @@ the same Bundles, `--seed` and profile give the same bytes.
 - PID follows the `from-fhir` rules: the MRN only from an identifier under
   the profile's `mrn` system or one `mrn_by_authority` maps (Synthea's MR
   identifier uses `http://hospital.smarthealthit.org`). A Patient with
-  neither, or a `birthDate` that is not a FHIR date, stops the run with the
-  file name.
+  neither stops the run. Input files are named by their position in sorted
+  path order (`file 3`), never by name, since Synthea names each file after
+  its patient.
+- The profile must expect `ADT^A04`, `ORM^O01` and `ORU^R01`, allow MSH-11
+  `T`, and have no HL7 separator in its first facility code or `hl7_version`.
 - The order code, priority and order time come from a ServiceRequest the
   study's `basedOn` names, else the study's `procedureCode`. The report text
   and status come from a DiagnosticReport whose `imagingStudy` names the
@@ -269,19 +272,24 @@ the same Bundles, `--seed` and profile give the same bytes.
   synthetic. Synthea's clinical-note reports are never used.
 - Accession, placer and visit numbers are 16-character hashes of the MRN
   and the source resource; the seed changes only times, report lines and
-  MSH-10. A study with no Encounter is its own outpatient visit.
+  MSH-10 (which also changes whenever a message's content does). A study
+  with no Encounter is its own outpatient visit. A procedure with no code
+  gets a local one (`IMGCT^CT imaging study^99HUB`).
 - Files are numbered in feed order (`00001_adt_a04.hl7`, ...), so
   `hl7bridge send msgs` replays them in order. `index.json` lists each
   study's source file, ImagingStudy, study UID, MRN, accession, visit and
   files, and each skipped study with its reason; it holds no names or
   birth dates.
 - `--out` must be new or empty, and everything is checked before the first
-  file is written. A study that cannot be written (no modality, a time with
-  no UTC offset, times out of order, a report status with no ORU
-  result status P, F or C, and so on) is skipped and listed; the
-  rest is written and the command exits 1.
+  file is written. `--out` may not be inside PATH. A study whose messages
+  the listener would not accept is skipped and listed (no modality, a time
+  with no UTC offset or outside 1900 to 2100, times out of order, a partial
+  `birthDate`, a padded MRN, a report status with no ORU result status P, F
+  or C, a Patient not in FHIR shape, a time in a repeated local hour when the
+  profile writes no offset, and so on); the rest is written and the command
+  exits 1.
 - Limits: 64 MiB per Bundle file, 20,000 files and 10,000 studies per run,
-  32 KiB of report text per study.
+  32 KiB and 500 lines of report text per study, 64 KiB per message.
 
 For a teaching lab, run it on the lab's own Synthea export with the lab
 profile, then `hl7bridge send msgs` to `listen --target fhir`: the patients
@@ -437,9 +445,10 @@ could do that print only their class name.
 | Bundle not fully committed | `error: FHIR server returned 200 for /fhir: entry 4 was not committed` (also for an answer that is not a `transaction-response`, or has the wrong number of entries; exit 1, and later Bundles are not sent) |
 | Replay filter | `error: --only-reason applies to --from quarantine only.` and `error: --only-reason takes one of hl7bridge's quarantine reason codes. Known: ...` |
 | `from-synthea --out` not empty | `error: --out msgs is not empty; from-synthea never mixes two runs. Pick a new folder.` |
-| `from-synthea`, a file that is not a Bundle | `error: a.json is not a FHIR Bundle. Point PATH at output/fhir.` |
+| `from-synthea`, a file that is not a Bundle | `error: file 1 is not a FHIR Bundle. Point PATH at output/fhir.` |
 | File system error | `error: FileNotFoundError: No such file or directory. Check the paths you passed.` (exit 2; the file name is not printed, since it can be a name read from a folder) |
 
 Each row has a test on its text in `tests/unit/test_cli.py`,
 `tests/unit/test_cli_messages.py`, `tests/unit/test_fhir_sync_mapping.py`,
+`tests/unit/test_from_synthea.py`,
 `tests/unit/test_config.py` or `tests/unit/test_demo.py`.

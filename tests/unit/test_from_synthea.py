@@ -32,17 +32,22 @@ from hl7bridge.store import connect
 from hl7bridge.synth import synthea
 from hl7bridge.synth.synthea import (
     INDEX_NAME,
+    SKIP_BIRTH_DATE,
     SKIP_CLASS,
+    SKIP_CODE,
     SKIP_DUPLICATE,
     SKIP_INPATIENT,
     SKIP_MODALITY,
     SKIP_NO_PATIENT,
     SKIP_ORDER,
+    SKIP_PATIENT_SHAPE,
+    SKIP_REPEATED_HOUR,
     SKIP_REPORT_COUNT,
     SKIP_REPORT_STATUS,
     SKIP_REPORT_TEXT,
     SKIP_STARTED,
     SKIP_TIME,
+    SKIP_TOO_LARGE,
     SKIP_UNSAFE_MRN,
     SYNTHETIC_LINE,
     generate_from_synthea,
@@ -93,7 +98,7 @@ fhir:
 
 def _registry(tmp_path: Path, **kwargs) -> HospitalRegistry:
     folder = tmp_path / "profiles"
-    folder.mkdir(exist_ok=True)
+    folder.mkdir(parents=True, exist_ok=True)
     (folder / "lab.yaml").write_text(_profile_text(**kwargs), encoding="utf-8")
     return HospitalRegistry.load_dir(folder)
 
@@ -252,6 +257,7 @@ def test_two_studies_in_one_visit_share_one_adt(tmp_path, hospital):
     second = copy.deepcopy(_resource(bundle, "ImagingStudy"))
     second["id"] = "00000000-5e1d-4a00-8000-000000000099"
     second["started"] = "2026-03-02T09:55:00-05:00"
+    second["encounter"] = {"reference": "Encounter/00000000-5e1d-4a00-8000-000000000011"}
     bundle["entry"].append({"fullUrl": f"urn:uuid:{second['id']}", "resource": second})
     run = generate_from_synthea(_write(tmp_path / "in", "a.json", bundle), hospital, seed=42)
     first, other = run.index["studies"][:2]
@@ -402,20 +408,20 @@ def test_a_file_that_is_not_a_bundle_is_refused(tmp_path, hospital):
     folder = tmp_path / "in"
     folder.mkdir()
     (folder / "a.json").write_bytes(b"{not json")
-    _usage(folder, hospital, "^a.json is not UTF-8 JSON.$")
+    _usage(folder, hospital, "^file 1 is not UTF-8 JSON.$")
     (folder / "a.json").write_bytes(b"\xff\xfe")
-    _usage(folder, hospital, "^a.json is not UTF-8 JSON.$")
+    _usage(folder, hospital, "^file 1 is not UTF-8 JSON.$")
     (folder / "a.json").write_bytes(b"[" * 100_000 + b"]" * 100_000)
-    _usage(folder, hospital, "^a.json is not UTF-8 JSON.$")
+    _usage(folder, hospital, "^file 1 is not UTF-8 JSON.$")
     _write(folder, "a.json", {"resourceType": "Patient"})
-    _usage(folder, hospital, "^a.json is not a FHIR Bundle.$")
+    _usage(folder, hospital, "^file 1 is not a FHIR Bundle.$")
     _write(folder, "a.json", {"resourceType": "Bundle", "entry": [{"fullUrl": "x"}]})
     _usage(folder, hospital, "Bundle.entry is not a list of entries with a resource")
 
 
 def test_the_size_limits_are_refused(tmp_path, hospital, monkeypatch):
     monkeypatch.setattr(synthea, "MAX_BUNDLE_BYTES", 1024)
-    _usage(FIXTURES, hospital, "^hospitalInformation1700000000000.json is larger than 1024 bytes.$")
+    _usage(FIXTURES, hospital, "^file 1 is larger than 1024 bytes.$")
     monkeypatch.setattr(synthea, "MAX_BUNDLE_BYTES", 64 * 1024 * 1024)
     monkeypatch.setattr(synthea, "MAX_FILES", 3)
     _usage(FIXTURES, hospital, "4 files under .*; the limit is 3.")
@@ -436,15 +442,17 @@ def test_a_profile_missing_a_needed_type_is_refused(tmp_path):
 
 def test_a_patient_outside_the_profiles_mrn_systems_is_refused_by_file(tmp_path):
     hospa = HospitalRegistry.load_dir(BUNDLED_PROFILES).by_id["HOSPA"]
-    with pytest.raises(UsageError, match=r"^qqfake_charlie.json: the Patient has no identifier"):
+    with pytest.raises(UsageError, match=r"^file 2: the Patient has no identifier"):
         generate_from_synthea(FIXTURES, hospa, seed=42)
 
 
-def test_a_bad_birth_date_is_refused_by_file(tmp_path, hospital):
+@pytest.mark.parametrize(
+    "born", ["05/01/1990", "1990", "1990-05", "2023-02-31", "0999-01-01", 19900105]
+)
+def test_a_birth_date_pid7_cannot_hold_skips_the_patient(tmp_path, hospital, born):
     bundle = _load("qqfake_charlie.json")
-    _resource(bundle, "Patient")["birthDate"] = "05/01/1990"
-    path = _write(tmp_path / "in", "c.json", bundle)
-    _usage(path, hospital, "^c.json: the Patient's birthDate is not a FHIR date")
+    _resource(bundle, "Patient")["birthDate"] = born
+    assert _skips(tmp_path, hospital, bundle) == [SKIP_BIRTH_DATE]
 
 
 def test_out_must_be_new_or_empty_and_files_are_never_replaced(tmp_path, hospital):
@@ -513,6 +521,12 @@ SKIP_CASES = {
         lambda b: _resource(b, "ServiceRequest").update(authoredOn="2026-07-19T23:00:00-04:00"),
         SKIP_ORDER,
     ),
+    "year 1": (lambda b: _cr(b).update(started="0001-01-01T00:05:00+00:00"), SKIP_STARTED),
+    "year 9999": (lambda b: _cr(b).update(started="9999-12-31T23:59:00+00:00"), SKIP_STARTED),
+    "code with two spaces": (
+        lambda b: _cr(b)["procedureCode"][0]["coding"][0].update(code="39  9208008"),
+        SKIP_CODE,
+    ),
     "encounter after exam": (
         lambda b: _resource(b, "Encounter")["period"].update(start="2026-03-02T10:00:00-05:00"),
         SKIP_ORDER,
@@ -542,6 +556,7 @@ def _linked_report(**fields) -> dict:
         ([_linked_report(status="registered")], SKIP_REPORT_STATUS),
         ([_linked_report(), _linked_report(id="r2")], SKIP_REPORT_COUNT),
         ([_linked_report(conclusion="x" * (32 * 1024 + 1))], SKIP_REPORT_TEXT),
+        ([_linked_report(conclusion="x\n" * 501)], SKIP_REPORT_TEXT),
         (
             [_linked_report(presentedForm=[{"contentType": "text/plain", "data": "@@@"}])],
             SKIP_REPORT_TEXT,
@@ -594,7 +609,7 @@ def test_the_same_study_twice_is_read_once(tmp_path, hospital):
     (folder / "sub").mkdir()
     shutil.copy(FIXTURES / "qqfake_charlie.json", folder / "sub" / "again.json")
     run = generate_from_synthea(folder, hospital, seed=42)
-    assert [(k.source, k.reason) for k in run.skipped] == [("sub/again.json", SKIP_DUPLICATE)]
+    assert [(k.source, k.reason) for k in run.skipped] == [("file 2", SKIP_DUPLICATE)]
     assert run.counts["ORM^O01"] == 1
 
 
@@ -607,7 +622,7 @@ def test_the_cli_exits_1_and_lists_skips(tmp_path, registry, capsys):
     assert f"  skipped 1 study(ies): {SKIP_STARTED}" in err
     index = json.loads((tmp_path / "o" / INDEX_NAME).read_text(encoding="utf-8"))
     assert index["skipped"] == [
-        {"imaging_study": CR_STUDY, "reason": SKIP_STARTED, "source": "b.json"}
+        {"imaging_study": CR_STUDY, "reason": SKIP_STARTED, "source": "file 1"}
     ]
     assert len(index["studies"]) == 1
 
@@ -629,8 +644,11 @@ def test_codes_priorities_and_text_are_written_safely(tmp_path, hospital):
         for r in (CR_STUDY, CT_STUDY)
     )
     cr_orm = parse_hl7(run.files[cr["order_file"]].decode())
-    assert get_field(cr_orm, "OBR-4", component=1) == ""
+    assert get_field(cr_orm, "OBR-4", component=1) == "IMGCR"
     assert get_field(cr_orm, "OBR-4", component=2) == "CR imaging study"
+    assert get_field(cr_orm, "OBR-4", component=3) == "99HUB"
+    for name, text in _messages(run):
+        assert lint_text(text, _registry(tmp_path)) == [], name
     assert get_field(cr_orm, "PID-5", component=1) == "ZZZ|PIPE^CARET"
     ct_orm = parse_hl7(run.files[ct["order_file"]].decode())
     assert get_field(ct_orm, "OBR-4", component=3) == "LN"
@@ -640,8 +658,8 @@ def test_codes_priorities_and_text_are_written_safely(tmp_path, hospital):
 def test_index_holds_no_names_or_birth_dates(hospital):
     run = generate_from_synthea(FIXTURES, hospital, seed=42)
     text = run.files[INDEX_NAME].decode()
-    for value in ("ZZZTEST", "ALPHA", "QQFAKE", "1961", "19610412"):
-        assert value not in text
+    for value in ("zzztest", "alpha", "qqfake", "charlie", "bravo", "1961", "19610412", ".json"):
+        assert value not in text.lower()
     assert ALPHA in text  # the MRN is the join key
 
 
@@ -661,5 +679,130 @@ def test_the_documented_error_lines(tmp_path, registry, capsys):
     args = ["from-synthea", str(path), "--hospital", "SYNLAB", "--out", str(tmp_path / "new")]
     assert cli.main([*args, *config]) == 2
     assert (
-        "error: a.json is not a FHIR Bundle. Point PATH at output/fhir." in capsys.readouterr().err
+        "error: file 1 is not a FHIR Bundle. Point PATH at output/fhir." in capsys.readouterr().err
     )
+
+
+# -- review round: inputs Synthea never writes, which must still not crash ----------------
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda p: p.update(identifier=5),
+        lambda p: p.update(identifier=[{"system": ["x"], "value": "1"}]),
+        lambda p: p["identifier"][1].update(type="MR"),
+        lambda p: p["identifier"][1]["type"].update(coding=["MR"]),
+        lambda p: p.update(name="Bob"),
+        lambda p: p.update(name=["Bob"]),
+        lambda p: p["name"][0].update(given=5),
+        lambda p: p["name"][0].update(family=["X"]),
+        lambda p: p.update(gender=1),
+    ],
+)
+def test_a_patient_not_in_fhir_shape_is_a_skip_not_a_crash(tmp_path, hospital, change):
+    bundle = _load("qqfake_charlie.json")
+    change(_resource(bundle, "Patient"))
+    assert _skips(tmp_path, hospital, bundle) == [SKIP_PATIENT_SHAPE]
+
+
+def test_a_lone_surrogate_is_not_utf8_json(tmp_path, hospital):
+    text = (FIXTURES / "qqfake_charlie.json").read_text(encoding="utf-8")
+    folder = tmp_path / "in"
+    folder.mkdir()
+    (folder / "c.json").write_bytes(text.replace('"QQFAKE"', r'"QQ\ud800"').encode())
+    _usage(folder, hospital, "^file 1 is not UTF-8 JSON.$")
+
+
+@pytest.mark.parametrize("mrn", [" ", "MRN1 ", " MRN1", "MRN,1", "MRN$1"])
+def test_an_mrn_the_listener_would_read_differently_skips_the_patient(tmp_path, hospital, mrn):
+    bundle = _load("qqfake_charlie.json")
+    _resource(bundle, "Patient")["identifier"][1]["value"] = mrn
+    assert _skips(tmp_path, hospital, bundle) == [SKIP_UNSAFE_MRN]
+
+
+def test_a_repeated_local_hour_is_skipped_only_without_offsets(tmp_path):
+    bundle = _load("qqfake_charlie.json")
+    _resource(bundle, "ImagingStudy")["started"] = "2026-11-01T05:50:00+00:00"  # 01:50 EDT
+    path = _write(tmp_path / "in", "c.json", bundle)
+    plain = _registry(tmp_path / "a", offset=False).by_id["SYNLAB"]
+    assert [k.reason for k in generate_from_synthea(path, plain, seed=42).skipped] == [
+        SKIP_REPEATED_HOUR
+    ]
+    with_offset = _registry(tmp_path / "b").by_id["SYNLAB"]
+    assert generate_from_synthea(path, with_offset, seed=42).skipped == []
+
+
+def test_a_visits_adt_comes_before_every_order_in_it(tmp_path, hospital):
+    bundle = _load("zzztest_alpha.json")
+    _resource(bundle, "Encounter", 1)["period"].pop("start")
+    later = copy.deepcopy(_ct(bundle))
+    later["id"] = "00000000-5e1d-4a00-8000-000000000098"
+    later["started"] = "2026-07-19T23:30:00-04:00"
+    order = copy.deepcopy(_resource(bundle, "ServiceRequest"))
+    order["id"] = "00000000-5e1d-4a00-8000-000000000097"
+    order["authoredOn"] = "2026-07-19T22:10:00-04:00"
+    later["basedOn"] = [{"reference": f"ServiceRequest/{order['id']}"}]
+    bundle["entry"] += [{"resource": later}, {"resource": order}]
+    run = generate_from_synthea(_write(tmp_path / "in", "a.json", bundle), hospital, seed=42)
+    emer = [s for s in run.index["studies"] if s["imaging_study"] != CR_STUDY]
+    assert len(emer) == 2 and emer[0]["adt_file"] == emer[1]["adt_file"]
+    for study in emer:
+        assert study["adt_file"] < study["order_file"] < study["report_file"]
+
+
+def test_a_profile_that_refuses_t_or_holds_a_separator_is_refused(tmp_path):
+    folder = tmp_path / "p"
+    folder.mkdir()
+    text = _profile_text().replace("  tag:", "  allowed_processing_ids: [D]\n  tag:")
+    (folder / "lab.yaml").write_text(text, encoding="utf-8")
+    hospital = HospitalRegistry.load_dir(folder).by_id["SYNLAB"]
+    _usage(FIXTURES, hospital, "does not allow processing id T")
+    text = _profile_text().replace("facility_codes: [SYNLAB]", 'facility_codes: ["ST&MARY"]')
+    (folder / "lab.yaml").write_text(text, encoding="utf-8")
+    hospital = HospitalRegistry.load_dir(folder).by_id["SYNLAB"]
+    _usage(FIXTURES, hospital, "holds an HL7 separator; it cannot go into MSH")
+
+
+def test_a_message_over_the_cap_skips_its_study(monkeypatch, hospital):
+    monkeypatch.setattr(synthea, "MAX_MESSAGE_BYTES", 600)
+    run = generate_from_synthea(FIXTURES, hospital, seed=42)
+    assert {k.reason for k in run.skipped} == {SKIP_TOO_LARGE} and len(run.skipped) == 4
+    assert not run.counts and json.loads(run.files[INDEX_NAME])["studies"] == []
+
+
+def test_a_skipped_copy_does_not_make_the_good_copy_a_duplicate(tmp_path, hospital):
+    folder = tmp_path / "in"
+    bad = _load("qqfake_charlie.json")
+    _resource(bad, "ImagingStudy")["started"] = "2026-09-01"
+    _write(folder, "a.json", bad)
+    _write(folder, "b.json", _load("qqfake_charlie.json"))
+    run = generate_from_synthea(folder, hospital, seed=42)
+    assert [(k.source, k.reason) for k in run.skipped] == [("file 1", SKIP_STARTED)]
+    assert run.counts["ORM^O01"] == 1
+
+
+def test_out_inside_path_is_refused(tmp_path, registry):
+    folder = _bundles(tmp_path, "qqfake_charlie.json")
+    with pytest.raises(UsageError, match="is inside"):
+        synthea.check_out(folder, folder / "out")
+    args = ["from-synthea", str(folder), "--hospital", "SYNLAB", "--out", str(folder / "o")]
+    assert cli.main([*args, "--config", str(tmp_path / "profiles")]) == 2
+    assert not (folder / "o").exists()
+
+
+def test_only_lower_case_json_files_are_read_on_every_os(tmp_path, hospital):
+    folder = tmp_path / "in"
+    folder.mkdir()
+    shutil.copy(FIXTURES / "qqfake_charlie.json", folder / "c.JSON")
+    _usage(folder, hospital, r"no \*\.json files under")
+
+
+def test_a_changed_message_gets_a_new_control_id(tmp_path, hospital):
+    before = generate_from_synthea(FIXTURES / "qqfake_charlie.json", hospital, seed=42)
+    bundle = _load("qqfake_charlie.json")
+    _resource(bundle, "Patient")["name"][0]["family"] = "QQOTHER"
+    after = generate_from_synthea(_write(tmp_path / "in", "c.json", bundle), hospital, seed=42)
+    ids = [{get_field(parse_hl7(t), "MSH-10") for _, t in _messages(r)} for r in (before, after)]
+    assert not ids[0] & ids[1]
+    assert before.index["studies"][0]["accession"] == after.index["studies"][0]["accession"]
