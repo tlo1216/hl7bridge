@@ -1241,12 +1241,16 @@ def test_a_folder_that_cannot_be_staged_is_a_usage_error_naming_no_path(
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows keeps the owner-only ACL mkdtemp sets")
 def test_the_output_gets_the_umask_modes_not_mkdtemps(tmp_path, hospital):
+    # Under 022, not the runner's own umask: with 077, mkdtemp's 0700 and the
+    # 0600 files already match it, so the test could not tell.
     out = tmp_path / "out"
-    write_run(generate_from_synthea(FIXTURES, hospital, seed=42), out)
-    mask = os.umask(0)
-    os.umask(mask)
-    assert out.stat().st_mode & 0o777 == 0o777 & ~mask
-    assert {p.stat().st_mode & 0o777 for p in out.iterdir()} == {0o666 & ~mask}
+    previous = os.umask(0o022)
+    try:
+        write_run(generate_from_synthea(FIXTURES, hospital, seed=42), out)
+    finally:
+        os.umask(previous)
+    assert out.stat().st_mode & 0o777 == 0o755
+    assert {p.stat().st_mode & 0o777 for p in out.iterdir()} == {0o644}
 
 
 def test_a_link_at_out_is_refused(tmp_path, registry, capsys):
