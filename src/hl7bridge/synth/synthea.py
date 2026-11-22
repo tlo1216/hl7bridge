@@ -21,9 +21,8 @@ never by their name: Synthea names each file after its patient.
 No clock, no network: the same input, seed and profile give the same
 bytes. Everything is rendered in memory and checked before ``write_run``
 writes a file, so a usage error leaves nothing behind; ``write_run`` then
-writes into a new folder beside ``--out`` and publishes it in one rename
-(or moves the files into an empty ``--out``), so a failed write leaves no
-partial output either. A study that cannot be
+writes into a new folder beside ``--out`` and renames it to ``--out`` in
+one step, so a failed write leaves no partial output either. A study that cannot be
 rendered as messages the listener accepts is skipped with a fixed reason
 (never a value), and the run reports it. Errors name PATH and ``--out`` by
 their option, never by the path, and the index names an ImagingStudy by
@@ -51,7 +50,7 @@ from typing import Any
 
 from ..config import HospitalConfig
 from ..demofiles import OwnedFiles, remove_owned
-from ..errors import UsageError
+from ..errors import DemoDirError, UsageError
 from ..fromfhir import Mrn, escape, mrn_systems, pick_mrn, pid_segment
 from ..hl7time import format_hl7_ts
 from ..v2fhir.common import TOKEN_SPECIALS
@@ -250,7 +249,7 @@ def _json_files(root: Path) -> Iterator[Path]:
     and ``os.walk`` both descend into a junction on Windows."""
     for dirpath, dirnames, filenames in os.walk(root, onerror=_raise):
         base = Path(dirpath)
-        dirnames[:] = sorted(d for d in dirnames if not _is_link(base / d))
+        dirnames[:] = [d for d in dirnames if not _is_link(base / d)]
         for name in filenames:
             candidate = base / name
             if candidate.suffix == ".json" and candidate.is_file():
@@ -426,14 +425,22 @@ def _study_uid(study: dict[str, Any]) -> str | None:
 def _report_text(report: dict[str, Any]) -> list[str]:
     """The linked report's lines, escaped. The cap leaves room for the
     synthetic line, so a report is never more than MAX_REPORT_LINES OBX."""
-    text = _str(report.get("conclusion"))
+    conclusion = report.get("conclusion")
+    if conclusion is not None and not isinstance(conclusion, str):
+        raise _StudySkipped(SKIP_REPORT_TEXT)
+    text = conclusion or ""
     if not text:
         for form in _list(report.get("presentedForm")):
             form = _obj(form)
-            if _str(form.get("contentType")).startswith("text/plain") and "data" in form:
+            kind = form.get("contentType")
+            if kind is not None and not isinstance(kind, str):
+                raise _StudySkipped(SKIP_REPORT_TEXT)
+            if _str(kind).startswith("text/plain") and form.get("data") is not None:
                 data = form["data"]
                 if not isinstance(data, str):  # a number, list or object is not base64
                     raise _StudySkipped(SKIP_REPORT_TEXT)
+                if not data:  # an empty form: look at the next one
+                    continue
                 try:
                     text = base64.b64decode(data, validate=True).decode("utf-8")
                 except (binascii.Error, ValueError):
@@ -1005,27 +1012,39 @@ def check_profile(hospital: HospitalConfig) -> None:
         )
 
 
-def _check_out_folder(out: Path) -> None:
-    """``--out`` is missing, or an empty real folder (not a link or a
-    junction, which a rename would replace or follow)."""
+def _refuse_link(out: Path) -> None:
     if _is_link(out):
         raise UsageError(
-            "--out is a link; from-synthea writes only into a new or empty real folder.",
+            "--out is a link; from-synthea writes only a new real folder.",
             hint="Pick a new folder.",
         )
+
+
+def _check_out_folder(out: Path) -> None:
+    """``--out`` must not exist yet: the run is written beside it and
+    renamed into place in one step, so a folder that is already there
+    (empty or not, or a link or junction) is refused."""
+    _refuse_link(out)
     if out.exists() and not out.is_dir():
         raise UsageError("--out exists and is not a folder.", hint="Pick a new folder.")
     if out.is_dir() and any(out.iterdir()):
         raise UsageError(
             "--out is not empty; from-synthea never mixes two runs.", hint="Pick a new folder."
         )
+    if out.is_dir():
+        raise UsageError(
+            "--out already exists; from-synthea writes a new folder, so a failed run"
+            " leaves nothing in it.",
+            hint="Pick a name that does not exist yet.",
+        )
 
 
 def check_out(path: Path, out: Path) -> None:
-    """Before any Bundle is read: ``--out`` must not be inside PATH (the
-    next run would read ``index.json`` as a Bundle), with links and
-    junctions resolved first, and must be a new or empty real folder.
-    Neither path is named: either can carry a patient's name."""
+    """Before any Bundle is read: ``--out`` is not a link, is not inside
+    PATH (the next run would read ``index.json`` as a Bundle), with links
+    and junctions on the way resolved, and does not exist yet. Neither path
+    is named: either can carry a patient's name."""
+    _refuse_link(out)
     if path.is_dir():
         target, root = out.resolve(), path.resolve()
         if target == root or target.is_relative_to(root):
@@ -1056,63 +1075,67 @@ def generate_from_synthea(path: Path, hospital: HospitalConfig, *, seed: int) ->
 STAGE_PREFIX = ".from-synthea-"
 
 
-def _changed_meanwhile() -> UsageError:
-    return UsageError(
-        "--out was created or changed while writing; nothing was written.",
-        hint="Pick a new folder.",
-    )
-
-
-def _move_into(stage: Path, out: Path, names: list[str]) -> None:
-    """Move the staged files into an existing empty ``out``, never over a
-    file that is there. On a failure the files already moved go back to the
-    stage, so ``out`` is left as it was."""
-    moved: list[str] = []
-    try:
-        for name in names:
-            if os.path.lexists(out / name):
-                raise _changed_meanwhile()
-            os.rename(stage / name, out / name)  # Windows refuses an existing target
-            moved.append(name)
-    except BaseException:
-        for name in reversed(moved):
-            os.rename(out / name, stage / name)
-        raise
+def _default_modes(folder: Path, names: list[str]) -> None:
+    """Linux and macOS: the modes a plain ``mkdir`` and ``open`` would give
+    under the umask, not ``mkdtemp``'s 0700 and the 0600 files, so another
+    account (a listener, a container's host user) can read the output as
+    before. Windows keeps the owner-only ACL ``mkdtemp`` sets."""
+    if os.name == "nt":
+        return
+    mask = os.umask(0)
+    os.umask(mask)
+    for name in names:
+        os.chmod(folder / name, 0o666 & ~mask)
+    os.chmod(folder, 0o777 & ~mask)
 
 
 def write_run(run: SyntheaRun, out: Path) -> None:
-    """Write the run to ``out``: a new folder, or an empty real one.
+    """Write the run as the new folder ``out``.
 
-    Every file is first written, created exclusively, into a new folder
-    that ``tempfile.mkdtemp`` makes beside ``out`` (private to you: mode
-    0700, files 0600, on Linux and macOS). When all are written, a missing
-    ``out`` is that folder renamed in one step; an existing empty ``out``
-    gets the files moved in. A failure at any point removes the staged
-    files and folder through ``demofiles.remove_owned`` (the one deleting
-    code in hl7bridge), so no partial output is left, and files another
-    writer put in ``out`` meanwhile are never touched."""
+    Every file is written, created exclusively, into a folder that
+    ``tempfile.mkdtemp`` makes beside ``out``; when all are written that
+    folder is renamed to ``out`` in one step. A failure before the rename
+    removes the staged files and folder through ``demofiles.remove_owned``
+    (the one deleting code in hl7bridge), so nothing is left in ``out``. A
+    folder another writer makes at ``out`` meanwhile is never written into:
+    the rename fails (or, on Linux and macOS, replaces it only if it is
+    still empty)."""
     _check_out_folder(out)
     parent = out.absolute().parent
-    parent.mkdir(parents=True, exist_ok=True)
-    existing = out.is_dir()
-    owned = OwnedFiles(Path(tempfile.mkdtemp(prefix=STAGE_PREFIX, dir=parent)), temporary=True)
+    try:
+        parent.mkdir(parents=True, exist_ok=True)
+        stage = Path(tempfile.mkdtemp(prefix=STAGE_PREFIX, dir=parent))
+    except OSError:
+        raise UsageError(
+            "cannot make a new folder beside --out; nothing was written.",
+            hint="Check that the folder that holds --out can be written to.",
+        ) from None
+    try:
+        owned = OwnedFiles(stage, temporary=True)
+    except (OSError, DemoDirError):
+        # The empty stage cannot be removed without its identity; it stays.
+        raise UsageError(
+            "cannot use the new folder made beside --out; nothing was written.",
+            hint="Check that the folder that holds --out can be written to.",
+        ) from None
     published = False
     try:
         for name, data in run.files.items():
             owned.write_bytes(owned.root / name, data, stamp=False)
-        if existing:
-            _move_into(owned.root, out, list(run.files))
-        else:
-            try:
-                os.rename(owned.root, out)
-            except OSError:
-                if os.path.lexists(out):
-                    raise _changed_meanwhile() from None
-                raise
-            published = True
+        _default_modes(owned.root, list(run.files))
+        try:
+            os.rename(owned.root, out)
+        except OSError:
+            if os.path.lexists(out):
+                raise UsageError(
+                    "--out was created while writing; nothing was written.",
+                    hint="Pick a new folder.",
+                ) from None
+            raise
+        published = True
     finally:
         if not published:
-            remove_owned(owned)  # an emptied stage after a move, or a failed run
+            remove_owned(owned)
 
 
 __all__ = [
@@ -1123,7 +1146,6 @@ __all__ = [
     "MAX_REPORT_LINES",
     "MAX_REPORT_TEXT_BYTES",
     "MAX_STUDIES",
-    "STAGE_PREFIX",
     "Skip",
     "SyntheaRun",
     "bundle_files",

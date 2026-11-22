@@ -20,10 +20,10 @@ from pathlib import Path
 
 import pytest
 
-from hl7bridge import cli
+from hl7bridge import cli, demofiles
 from hl7bridge.config import ALLOWED_ACCESSION_FIELDS, HospitalRegistry
 from hl7bridge.demofiles import OwnedFiles
-from hl7bridge.errors import UsageError
+from hl7bridge.errors import DemoDirError, UsageError
 from hl7bridge.fhir.client import HapiClient
 from hl7bridge.fhir.runscope import RunScope
 from hl7bridge.hl7time import parse_hl7_ts
@@ -486,7 +486,7 @@ def test_a_birth_date_pid7_cannot_hold_skips_the_patient(tmp_path, hospital, bor
     assert _skips(tmp_path, hospital, bundle) == [SKIP_BIRTH_DATE]
 
 
-def test_out_must_be_new_or_empty_and_files_are_never_replaced(tmp_path, hospital):
+def test_out_must_be_new_and_files_are_never_replaced(tmp_path, hospital):
     run = generate_from_synthea(FIXTURES, hospital, seed=42)
     (tmp_path / "file").write_text("x", encoding="utf-8")
     with pytest.raises(UsageError, match="exists and is not a folder"):
@@ -494,6 +494,9 @@ def test_out_must_be_new_or_empty_and_files_are_never_replaced(tmp_path, hospita
     write_run(run, tmp_path / "out")
     with pytest.raises(UsageError, match="is not empty; from-synthea never mixes two runs"):
         write_run(run, tmp_path / "out")
+    (tmp_path / "empty").mkdir()
+    with pytest.raises(UsageError, match="already exists; from-synthea writes a new folder"):
+        write_run(run, tmp_path / "empty")
 
 
 def test_a_usage_error_in_the_last_file_writes_nothing(tmp_path, registry):
@@ -608,6 +611,8 @@ def _linked_report(**fields) -> dict:
             [_linked_report(presentedForm=[{"contentType": "text/plain", "data": {"a": 1}}])],
             SKIP_REPORT_TEXT,
         ),
+        ([_linked_report(conclusion=12345)], SKIP_REPORT_TEXT),
+        ([_linked_report(presentedForm=[{"contentType": 5, "data": "eA=="}])], SKIP_REPORT_TEXT),
         ([_linked_report(issued="2026-07-19T22:00:00-04:00")], SKIP_ORDER),
         ([_linked_report(issued="2026-07-19")], SKIP_TIME),
     ],
@@ -636,6 +641,17 @@ def test_a_report_linked_through_the_service_request_is_used(tmp_path, hospital)
         "OBX|1|TX|RPT^Report Text||FINDINGS: Linked by order."
         in run.files[study["report_file"]].decode()
     )
+
+
+def test_an_empty_text_form_is_passed_over_for_the_next(tmp_path, hospital):
+    bundle = _load("zzztest_alpha.json")
+    text = base64.b64encode(b"FINDINGS: The second form.").decode()
+    forms = [{"contentType": "text/plain", "data": ""}, {"contentType": "text/plain", "data": text}]
+    bundle["entry"].append({"resource": _linked_report(presentedForm=forms)})
+    run = generate_from_synthea(_write(tmp_path / "in", "b.json", bundle), hospital, seed=42)
+    study = next(s for s in run.index["studies"] if s["imaging_study"] == CT_STUDY)
+    assert study["report_text"] == "source"
+    assert "FINDINGS: The second form." in run.files[study["report_file"]].decode()
 
 
 def test_an_inpatient_study_is_skipped_when_the_profile_has_no_a01(tmp_path):
@@ -960,11 +976,14 @@ def test_no_error_or_status_line_names_a_path(tmp_path, registry, capsys, monkey
     (full / "x").write_text("x", encoding="utf-8")
     a_file = tmp_path / f"file{SECRET}"
     a_file.write_text("x", encoding="utf-8")
+    empty = tmp_path / f"empty{SECRET}"
+    empty.mkdir()
     refused = [
         [str(folder / f"{SECRET}.json"), "--out", str(tmp_path / f"o1{SECRET}")],  # missing
         [str(folder), "--out", str(tmp_path / f"o2{SECRET}")],  # an empty folder
         [str(FIXTURES), "--out", str(full)],  # --out not empty
         [str(FIXTURES), "--out", str(a_file)],  # --out a file
+        [str(FIXTURES), "--out", str(empty)],  # --out an existing empty folder
     ]
     for args in refused:
         assert cli.main(["from-synthea", *args, *config]) == 2, args
@@ -980,7 +999,7 @@ def test_no_error_or_status_line_names_a_path(tmp_path, registry, capsys, monkey
     good = [str(FIXTURES / "qqfake_charlie.json"), "--out", str(tmp_path / f"good{SECRET}")]
     assert cli.main(["from-synthea", *good, *config]) == 0
     captured = capsys.readouterr()
-    assert captured.err.count("error: ") == 7
+    assert captured.err.count("error: ") == 8
     assert SECRET not in captured.out + captured.err
 
 
@@ -1085,19 +1104,31 @@ def test_msh10_changes_with_msh4_and_msh12(tmp_path, change):
 
 
 @pytest.mark.parametrize(
-    "authority", ["ST&MARY", "ST^MARY", "ST~MARY", "ST\\MARY", "ST|MARY", " ST", "ST ", "ST MARY"]
+    ("authority", "refused"),
+    [
+        ("ST&MARY", True),
+        (" ST", True),
+        ("ST ", True),
+        ("ST^MARY", False),
+        ("ST~MARY", False),
+        ("ST\\MARY", False),
+        ("ST|MARY", False),
+        ("ST MARY", False),
+    ],
 )
-def test_an_mrn_authority_the_direct_listener_cannot_read_back_is_refused(tmp_path, authority):
+def test_an_mrn_authority_the_direct_listener_cannot_read_back_is_refused(
+    tmp_path, authority, refused
+):
     registry = _registry(tmp_path, by_authority=f"{{{json.dumps(authority)}: {OTHER_MRN_SYSTEM}}}")
     bundle = _load("qqfake_charlie.json")
     patient = _resource(bundle, "Patient")
     patient["identifier"][1]["system"] = OTHER_MRN_SYSTEM
     path = _write(tmp_path / "in", "c.json", bundle)
-    try:
-        run = generate_from_synthea(path, registry.by_id["SYNLAB"], seed=42)
-    except UsageError as exc:
-        assert "mrn_by_authority" in str(exc)
+    if refused:
+        with pytest.raises(UsageError, match="mrn_by_authority"):
+            generate_from_synthea(path, registry.by_id["SYNLAB"], seed=42)
         return
+    run = generate_from_synthea(path, registry.by_id["SYNLAB"], seed=42)
     _, acks = _direct(tmp_path, registry, run, [patient])
     assert {code for _, code in acks} == {"AA"}, acks
 
@@ -1148,36 +1179,74 @@ def test_a_failed_write_leaves_no_output_behind(tmp_path, hospital, monkeypatch)
     parent = tmp_path / "parent"
     with pytest.raises(OSError):
         write_run(run, parent / "out")
-    assert not parent.exists() or list(parent.iterdir()) == []
-    (parent / "empty").mkdir(parents=True, exist_ok=True)
-    calls.clear()
-    with pytest.raises(OSError):
-        write_run(run, parent / "empty")
-    assert [p.name for p in parent.iterdir()] == ["empty"]
-    assert list((parent / "empty").iterdir()) == []
+    assert list(parent.iterdir()) == []  # no --out, no staged folder
 
 
 def test_an_out_created_by_another_writer_meanwhile_is_left_alone(tmp_path, hospital, monkeypatch):
     run = generate_from_synthea(FIXTURES, hospital, seed=42)
-    target = tmp_path / "unset"
+    out = tmp_path / "out"
     real_write = OwnedFiles.write_bytes
 
     def racing_write(self, path, data, **kwargs):
         real_write(self, path, data, **kwargs)
         if path.name == INDEX_NAME:  # the last file: another writer makes --out now
-            target.mkdir(exist_ok=True)
-            (target / "00001_adt_a04.hl7").write_text("theirs", encoding="utf-8")
+            out.mkdir()
+            (out / "00001_adt_a04.hl7").write_text("theirs", encoding="utf-8")
 
     monkeypatch.setattr(OwnedFiles, "write_bytes", racing_write)
-    for existing in (False, True):
-        target = tmp_path / f"out{existing}"
-        if existing:
-            target.mkdir()
-        with pytest.raises(UsageError, match=r"^--out was created or changed while writing"):
-            write_run(run, target)
-        assert [p.name for p in target.iterdir()] == ["00001_adt_a04.hl7"]
-        assert (target / "00001_adt_a04.hl7").read_text(encoding="utf-8") == "theirs"
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["outFalse", "outTrue", "profiles"]
+    with pytest.raises(UsageError, match=r"^--out was created while writing"):
+        write_run(run, out)
+    assert [p.name for p in out.iterdir()] == ["00001_adt_a04.hl7"]
+    assert (out / "00001_adt_a04.hl7").read_text(encoding="utf-8") == "theirs"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["out", "profiles"]
+
+
+def test_an_existing_empty_out_is_refused_before_any_bundle_is_read(tmp_path, registry, capsys):
+    folder = tmp_path / "in"
+    folder.mkdir()
+    (folder / "a.json").write_bytes(b"{")
+    out = tmp_path / "out"
+    out.mkdir()
+    config = ["--hospital", "SYNLAB", "--config", str(tmp_path / "profiles")]
+    assert cli.main(["from-synthea", str(folder), "--out", str(out), *config]) == 2
+    assert (
+        "error: --out already exists; from-synthea writes a new folder" in capsys.readouterr().err
+    )
+    assert list(out.iterdir()) == []
+
+
+@pytest.mark.parametrize("where", ["mkdtemp", "identity"])
+def test_a_folder_that_cannot_be_staged_is_a_usage_error_naming_no_path(
+    tmp_path, hospital, monkeypatch, where
+):
+    run = generate_from_synthea(FIXTURES, hospital, seed=42)
+    out = tmp_path / SECRET / "out"
+    if where == "mkdtemp":
+
+        def refuse(*args, **kwargs):
+            raise PermissionError(13, "Permission denied", str(out.parent))
+
+        monkeypatch.setattr(synthea.tempfile, "mkdtemp", refuse)
+    else:
+
+        def refuse(path):
+            raise DemoDirError(f"{path} is not a real folder")
+
+        monkeypatch.setattr(demofiles, "dir_identity", refuse)
+    with pytest.raises(UsageError) as caught:
+        write_run(run, out)
+    assert SECRET not in f"{caught.value} {caught.value.hint}"
+    assert not out.exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows keeps the owner-only ACL mkdtemp sets")
+def test_the_output_gets_the_umask_modes_not_mkdtemps(tmp_path, hospital):
+    out = tmp_path / "out"
+    write_run(generate_from_synthea(FIXTURES, hospital, seed=42), out)
+    mask = os.umask(0)
+    os.umask(mask)
+    assert out.stat().st_mode & 0o777 == 0o777 & ~mask
+    assert {p.stat().st_mode & 0o777 for p in out.iterdir()} == {0o666 & ~mask}
 
 
 def test_a_link_at_out_is_refused(tmp_path, registry, capsys):

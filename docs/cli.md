@@ -293,12 +293,17 @@ the same Bundles, `--seed` and profile give the same bytes.
   reason; it holds no names or birth dates. A copy of a study already
   written (the same MRN and ImagingStudy) is skipped as a duplicate; a copy
   skipped for its own reason never blocks a later good one.
-- `--out` must be new or an empty real folder (not a link or junction),
-  and may not be inside PATH (links and junctions resolved); both are
-  checked before any Bundle is read. Everything is rendered and checked
-  before the first file is written. The files go into a new hidden folder
-  beside `--out` that is renamed to `--out` when all are written (an empty
-  `--out` is replaced), so a failed write leaves nothing behind. A study
+- `--out` must not exist yet (an existing folder, even an empty one, a
+  link or a junction is refused) and may not be inside PATH (links and
+  junctions resolved); both are checked before any Bundle is read. Its
+  parent folder must be writable, since the run is staged there: in Docker,
+  mount the parent of `--out`, not `--out` itself. Everything is rendered
+  and checked before the first file is written. The files go into a new
+  hidden `.from-synthea-*` folder beside `--out` that is renamed to `--out`
+  in one step when all are written, so a failed write leaves no partial
+  output in `--out`. On Linux and macOS the output gets the usual umask
+  modes; on Windows it keeps the owner-only access that Python gives a new
+  temporary folder. A study
   whose messages the listener would not accept is skipped and listed (no
   modality, a time with no UTC offset or outside 1900 to 2100, times out of
   order, a partial or null `birthDate`, a padded MRN, a report status with
@@ -309,6 +314,15 @@ the same Bundles, `--seed` and profile give the same bytes.
 - Limits: 64 MiB per Bundle file, 20,000 files and 10,000 studies per run,
   32 KiB and 499 lines of report text per study (500 OBX with the synthetic
   line), 64 KiB per message.
+- Known limits: on Linux and macOS, an empty folder another program makes
+  at `--out` in the instant between the last write and the rename is
+  replaced by the run (a folder with anything in it is refused). On
+  Windows a virus scanner that still holds a new file can make the rename
+  fail; nothing is written and a rerun works. If cleanup after a failure
+  cannot remove a staged file (one held open), a hidden `.from-synthea-*`
+  folder stays beside `--out`. On a case-insensitive macOS volume the
+  inside-PATH check compares names case-sensitively. A file linked into
+  PATH is read; only linked folders are skipped.
 
 For a teaching lab, run it on the lab's own Synthea export with the lab
 profile, then `hl7bridge send msgs` to `listen --target fhir`: the patients
