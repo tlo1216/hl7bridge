@@ -17,6 +17,12 @@ profile format may still change between minor versions.
   files. Same input and `--seed` give the same bytes. Only message types
   hl7bridge already accepts are written.
 
+### Fixed
+
+- `from-fhir`: a Patient whose `birthDate` is JSON null (or 0, false or a
+  list) is refused like any other `birthDate` that is not a FHIR date. It
+  used to be written into PID-7 as `None`, which the listener rejects.
+
 ## [0.6.0] - 2026-11-21
 
 ### Fixed

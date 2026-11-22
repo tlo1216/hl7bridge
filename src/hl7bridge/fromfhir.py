@@ -130,7 +130,8 @@ def mrn_authority(hospital: HospitalConfig, mrn: Mrn) -> str:
 
 def pid_segment(hospital: HospitalConfig, patient: dict[str, Any], mrn: Mrn) -> str:
     """PID with the MRN, name, birth date and sex of a FHIR Patient, every
-    value escaped. A ``birthDate`` that is not a FHIR date is refused."""
+    value escaped. A ``birthDate`` that is not a FHIR date (JSON null
+    included) is refused."""
     name = (patient.get("name") or [{}])[0]
     given = name.get("given") or []
     xpn = "^".join(
@@ -141,9 +142,11 @@ def pid_segment(hospital: HospitalConfig, patient: dict[str, Any], mrn: Mrn) -> 
         ]
     ).rstrip("^")
     raw_born = patient.get("birthDate", "")
-    if raw_born and not (isinstance(raw_born, str) and _FHIR_DATE.fullmatch(raw_born)):
+    # Absent or "" leaves PID-7 empty. JSON null, 0, false or a list is not
+    # a FHIR date either, so it is refused, never written as "None".
+    if raw_born != "" and not (isinstance(raw_born, str) and _FHIR_DATE.fullmatch(raw_born)):
         raise UsageError("the Patient's birthDate is not a FHIR date; nothing was written.")
-    born = str(raw_born).replace("-", "")
+    born = raw_born.replace("-", "")
     sex = _GENDER.get(str(patient.get("gender", "")), "")
     cx = f"{escape(mrn.value)}^^^{escape(mrn_authority(hospital, mrn))}^MR"
     return "|".join(["PID", "1", "", cx, "", xpn, "", born, sex])
