@@ -10,7 +10,9 @@ values returned here are plain text and must NOT be unescaped again.
 
 from __future__ import annotations
 
+import functools
 import re
+import string
 import unicodedata
 
 import hl7
@@ -25,21 +27,229 @@ install_third_party_redaction()
 _FIELD_REF_RE = re.compile(r"^([A-Z][A-Z0-9]{2})-(\d{1,2})$")
 
 
+_EMPTY_SEGMENTS = re.compile(r"\r{2,}")
+
+
 def normalize_segments(raw: str) -> str:
-    """Normalize segment terminators to the HL7-standard carriage return."""
-    return raw.replace("\r\n", "\r").replace("\n", "\r").strip("\r") + "\r"
+    """Normalize segment terminators to the HL7-standard carriage return.
+
+    Empty segment lines (a doubled terminator, CR CR or CR LF CR LF, anywhere
+    in the message) are dropped: a lenient reading of a sender fault. CR
+    only ever ends a segment (in data it must be escaped), so an empty line
+    holds no segment id and no field, and dropping it removes no data. Left
+    in, python-hl7 makes it a segment with no id, and reading any segment by
+    name then fails: every field read as empty, so MSH-10 looked missing. A
+    line of only spaces is not empty and is kept."""
+    text = raw.replace("\r\n", "\r").replace("\n", "\r")
+    return _EMPTY_SEGMENTS.sub("\r", text).strip("\r") + "\r"
 
 
-def parse_hl7(raw: str) -> hl7.Message:
-    normalized = normalize_segments(raw)
-    if not normalized.strip():
-        raise HL7ParseError("empty message")
+BATCH_REFUSAL = (
+    "batch and file wrappers (BHS, BTS, FHS, FTS) are not supported, send one message per frame"
+)
+_WRAPPER_IDS = frozenset({"BHS", "BTS", "FHS", "FTS"})
+_SEGMENT_ID = re.compile(r"[A-Z][A-Z0-9]{2}")
+# The characters a field separator or an encoding character may be: ASCII
+# punctuation. Letters, digits, whitespace, controls, a BOM and any non-ASCII
+# character are not.
+_PUNCTUATION = string.punctuation
+
+
+class HL7RefusedError(HL7ParseError):
+    """A refusal whose text names no value from the message (a segment's
+    position, a fixed reason), so a command may print it."""
+
+
+class HL7BatchError(HL7RefusedError):
+    """A BHS, BTS, FHS or FTS segment: a batch or file wrapper."""
+
+
+@functools.lru_cache(maxsize=len(_PUNCTUATION))
+def _header_pattern(separator: str) -> re.Pattern[str]:
+    others = "".join(re.escape(c) for c in _PUNCTUATION if c != separator)
+    sep = re.escape(separator)
+    return re.compile(f"MSH{sep}([{others}]{{4,5}}){sep}")
+
+
+@functools.lru_cache(maxsize=len(_PUNCTUATION) ** 2)
+def _typed_tail(separator: str, component: str) -> re.Pattern[str]:
+    """What follows a header's closing separator when it is a message header:
+    six fields (MSH-3 to MSH-8), each with no CR, LF or separator, then MSH-9:
+    three capital letters, ``component``, three capital letters or digits, then
+    its end or another component, and the end of the field. One match reads at
+    most the next seven fields of the same line, so a scan of a text is linear."""
+    sep = re.escape(separator)
+    comp = re.escape(component)
+    field = f"[^{sep}\r\n]"
+    return re.compile(
+        f"(?:{field}*{sep}){{6}}[A-Z]{{3}}{comp}[A-Z0-9]{{3}}(?:{comp}{field}*)?(?=[{sep}\r\n]|$)"
+    )
+
+
+def header_starts(text: str, separator: str) -> list[int]:
+    """Where a header sits in ``text``: MSH, the field separator, four or five
+    pairwise distinct ASCII punctuation characters (none the separator), the
+    separator again, as in ``MSH|^~\\&|``, and a message type at its MSH-9
+    position (the seventh field after the header, in the same segment line):
+    three capital letters, its first encoding character, three capital
+    letters or digits. A shorter text, such as ``ZMD|MSH|!@#$|``, is a value.
+    One pass, linear in the text."""
+    found: list[int] = []
+    for m in _header_pattern(separator).finditer(text):
+        encoding = m.group(1)
+        if len(set(encoding)) != len(encoding):
+            continue
+        if _typed_tail(separator, encoding[0]).match(text, m.end()) is None:
+            continue
+        found.append(m.start())
+    return found
+
+
+def starts_message(segment: str) -> bool:
+    """True when a segment line of a file starts a new message: a full header,
+    ``MSH``, the field separator, four or five pairwise distinct ASCII
+    punctuation characters (none the separator) and the separator again, as in
+    ``MSH|^~\\&|``. ``MSHIP ...`` or ``MSH: note`` after a raw line break in a
+    value is a continuation line, refused in its message, not the start of
+    another.
+
+    Limit, documented: a message whose own header is damaged (``MSH|^~&|``,
+    ``MSH|^~\\\\&|``) is not a split point, so it joins the message before
+    it, which is then refused as more than one MSH segment, and the message
+    numbers after it shift by one."""
+    if segment[:3] != "MSH" or len(segment) < 4 or segment[3] not in _PUNCTUATION:
+        return False
+    header = _header_pattern(segment[3]).match(segment)
+    return header is not None and len(set(header.group(1))) == len(header.group(1))
+
+
+def _prepared(segments: list[str]) -> list[str]:
+    """``segments`` as python-hl7 reads them: it strips whitespace from the
+    start of the whole message only, so the first segment that holds anything
+    loses its leading whitespace and no other does. Positions are kept."""
+    first = next((n for n, s in enumerate(segments) if s.strip()), None)
+    if first is None:
+        return list(segments)
+    return [*segments[:first], segments[first].lstrip(), *segments[first + 1 :]]
+
+
+def _first_separator(segments: list[str]) -> str:
+    """MSH-1 of the first MSH segment of ``_prepared`` segments ('' when there
+    is none or it is odd)."""
+    for segment in segments:
+        if segment.startswith("MSH"):
+            return segment[3] if len(segment) > 3 and segment[3] in _PUNCTUATION else ""
+    return ""
+
+
+def _is_wrapper(segment: str) -> bool:
+    return segment[:3] in _WRAPPER_IDS and (len(segment) == 3 or segment[3] in _PUNCTUATION)
+
+
+def check_wrappers(segments: list[str]) -> None:
+    """Raise HL7BatchError when a segment is a BHS, BTS, FHS or FTS (a batch or
+    file wrapper). For a file of several messages: it runs on the whole file
+    before the split, since a wrapper belongs to no one message."""
+    if any(_is_wrapper(segment) for segment in _prepared(segments)):
+        raise HL7BatchError(BATCH_REFUSAL)
+
+
+def check_segment_ids(segments: list[str]) -> None:
+    """Raise HL7RefusedError unless every segment of one message starts with
+    an id of three characters, the first a capital letter and the others
+    capital letters or digits, then the field separator (MSH-1 of the first
+    MSH) or its end. Only the first segment loses its leading whitespace (as
+    python-hl7 does for the message), so ``\\r OBX|`` is refused. A BOM or NUL
+    before MSH, a lowercase id, ``NTE `` and ``MSH `` are refused, naming the
+    segment's position and never its text. A BHS, BTS, FHS or FTS segment (a
+    batch or file wrapper) is refused with HL7BatchError. A line of only
+    whitespace is skipped. ``segments`` are CR-split, none holding a CR."""
+    segments = _prepared(segments)
+    separator = _first_separator(segments)
+    for position, segment in enumerate(segments, start=1):
+        if not segment.strip():
+            continue
+        seg_id, after = segment[:3], segment[3:4]
+        if _is_wrapper(segment):
+            raise HL7BatchError(BATCH_REFUSAL)
+        if seg_id == "MSH":
+            ok = not after or after in _PUNCTUATION
+        else:
+            # With no MSH to name the separator any punctuation passes; the parse fails anyway.
+            ok = bool(_SEGMENT_ID.fullmatch(seg_id)) and (
+                not after or (after == separator if separator else after in _PUNCTUATION)
+            )
+        if not ok:
+            raise HL7RefusedError(
+                f"segment {position} does not start with a segment id "
+                "(a capital letter, then two capital letters or digits) and the field separator"
+            )
+
+
+def check_one_message(normalized: str) -> None:
+    """Raise HL7RefusedError unless ``normalized`` (``normalize_segments``)
+    can hold exactly one message: ``check_segment_ids`` passes and there is no
+    second MSH, which is a segment line that starts with MSH or, in the text,
+    a second header (``header_starts``, a message type at its MSH-9 included)
+    with the first message's own field separator, as a message that lost its
+    segment terminator holds inside its last field. A field separator must be
+    escaped in a value, so valid data holds none. Not detected: a missing
+    terminator plus a header that is damaged (fewer than four or more than
+    five encoding characters, a repeated one, a non-punctuation one, a NUL or
+    other character inside ``MSH``) or has another field separator. A file of
+    several messages is split first (``starts_message``) and each message is
+    checked on its own, with its own field separator."""
+    segments = normalized.split("\r")
+    if segments and segments[-1] == "":
+        segments.pop()
+    check_segment_ids(segments)
+    prepared = _prepared(segments)
+    first = -1
+    offset = 0
+    count = 0
+    for raw, segment in zip(segments, prepared, strict=True):
+        if segment.startswith("MSH"):
+            count += 1
+            if first < 0:
+                first = offset + len(raw) - len(segment)
+        offset += len(raw) + 1
+    separator = _first_separator(prepared)
+    starts = header_starts(normalized, separator) if separator else []
+    if count > 1 or any(start != first for start in starts):
+        raise HL7RefusedError("more than one MSH segment (more than one message)")
+
+
+def _parse_checked(normalized: str) -> hl7.Message:
+    """python-hl7's parse with its failures as HL7ParseError. No second-message
+    check: the callers that skip it read only the first message's MSH."""
     try:
         return hl7.parse(normalized)
     except (hl7.ParseException, ValueError, IndexError) as exc:
         raise HL7ParseError(f"not parseable as HL7 v2: {exc}") from exc
     except AssertionError as exc:  # python-hl7 asserts on repeated encoding characters
         raise HL7ParseError("not parseable as HL7 v2: bad MSH encoding characters") from exc
+
+
+def parse_reply(raw: str) -> hl7.Message:
+    """Parse a reply (an ACK) as sent. Not the checks for what hl7bridge takes
+    in (``check_one_message``): a third party's ACK may quote a header-like
+    text in a later segment, and the caller reads its MSA, not a message to
+    store."""
+    normalized = normalize_segments(raw)
+    if not normalized.strip():
+        raise HL7ParseError("empty message")
+    return _parse_checked(normalized)
+
+
+def parse_hl7(raw: str) -> hl7.Message:
+    """Parse one message. More than one MSH segment (two messages in one
+    frame or file, which python-hl7 would read as one) is refused. Only the
+    start of the whole message loses leading whitespace, as in python-hl7."""
+    normalized = normalize_segments(raw)
+    if not normalized.strip():
+        raise HL7ParseError("empty message")
+    check_one_message(normalized)
+    return _parse_checked(normalized)
 
 
 def split_field_ref(ref: str) -> tuple[str, int]:
@@ -194,9 +404,11 @@ def control_id_of(raw: bytes) -> str:
     """MSH-10 of a frame, normalized (``normalize_control_id``), or '' when
     there is no readable one. The frame is read as the listener reads it: line
     ends become CR and leading whitespace is skipped (python-hl7 strips it).
-    Only the MSH segment is decoded, and strictly, so a message whose body is
-    broken or not UTF-8 still names its control id, but an MSH that is not
-    UTF-8 names none: replacement characters would make distinct ids equal.
+    Only the MSH segment is decoded, up to a second header on its line (the
+    one ``check_one_message`` counts: a message type at its MSH-9), and
+    strictly, so a message whose body is broken or not UTF-8 still names its
+    control id, but an MSH that is not UTF-8 names none: replacement characters
+    would make distinct ids equal.
     An escape other than a separator or hex escape names none either. Sender
     and listener both use this, so they agree."""
     text = raw.decode("utf-8", errors="surrogateescape")
@@ -204,9 +416,16 @@ def control_id_of(raw: bytes) -> str:
     first = text.split("\r", 1)[0]
     if not first.startswith("MSH"):
         return ""
+    if len(first) > 3 and first[3] in _PUNCTUATION:
+        # A second message on this line (a missing CR) must not lend its fields.
+        later = [n for n in header_starts(first, first[3]) if n > 0]
+        if later:
+            first = first[: later[0]]
     try:
         first.encode("utf-8")  # a lone surrogate is a byte that was not UTF-8
-        value = bounded_field(parse_hl7(first), "MSH-10")
+        # Not parse_hl7: a second message joined onto this line must not hide
+        # the first one's id, which a refusal can then echo.
+        value = bounded_field(_parse_checked(normalize_segments(first)), "MSH-10")
     except (HL7ParseError, UnicodeError, ValueError, IndexError, KeyError):
         return ""
     return normalize_control_id(value) if value is not None else ""

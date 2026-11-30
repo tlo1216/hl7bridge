@@ -1,14 +1,25 @@
 """Pipeline: every row of the ACK decision table, tested with a real store."""
 
+import asyncio
 from datetime import UTC, datetime
 
 import pytest
 
 from hl7bridge.config import HospitalRegistry
+from hl7bridge.ingest import send_messages, serve
 from hl7bridge.ingest.parser import get_field, parse_hl7
 from hl7bridge.ingest.pipeline import IngestPipeline
 from hl7bridge.profiles import BUNDLED_PROFILES
 from hl7bridge.store import connect, quarantine_summary
+
+from ..blanklines import (
+    BATCH_LED_JOINS,
+    BEFORE_MSH,
+    ONLY_TERMINATORS,
+    TWO_MESSAGE_JOINS,
+    VARIANTS,
+    with_blank_lines,
+)
 
 CONFIG_DIR = BUNDLED_PROFILES
 FIXED_NOW = datetime(2026, 10, 7, 19, 0, tzinfo=UTC)
@@ -162,6 +173,134 @@ def test_valid_oru_stores_report_text(pipeline):
     assert row["status"] == "F"
     assert row["report_text"] == "No acute findings."
     assert row["result_at_utc"] == "2026-10-07T17:30:00+00:00"  # 10:30 PDT
+
+
+@pytest.mark.parametrize("variant", sorted(VARIANTS))
+def test_empty_segment_lines_are_skipped(pipeline, tmp_path, variant):
+    obx = "OBX|1|TX|IMPRESSION||No acute findings.||||||F"
+    final = obr(result_ts="20261007103000", status="F")
+    clean = msg(PID, "ORC|RE|PL1|FIL1", final, obx, msg_type="ORU^R01").decode()
+    sent = with_blank_lines(variant, clean)
+    ack = pipeline.handle_bytes(sent.encode())
+    assert ack_fields(ack) == ("AA", "C1")
+    assert quarantine_summary(pipeline.conn) == {}
+    # The same rows as the message without empty lines, in a second store;
+    # the raw text is kept as it was received.
+    conn = connect(tmp_path / "clean.db")
+    reference = IngestPipeline(HospitalRegistry.load_dir(CONFIG_DIR), conn, clock=lambda: FIXED_NOW)
+    assert ack_fields(reference.handle_bytes(clean.encode())) == ("AA", "C1")
+    for table in ("messages", "patients", "orders", "studies", "encounters", "reports"):
+        query = f"SELECT * FROM {table} ORDER BY 1"
+        got = [dict(r) for r in pipeline.conn.execute(query)]
+        want = [dict(r) for r in conn.execute(query)]
+        if table == "messages":
+            assert [r.pop("raw") for r in got] == [sent]
+            assert [r.pop("raw") for r in want] == [clean]
+        assert got == want, table
+    assert pipeline.conn.execute("SELECT report_text FROM reports").fetchone()[0] == (
+        "No acute findings."
+    )
+    conn.close()
+
+
+def test_the_listener_acks_a_message_with_empty_segment_lines(pipeline):
+    """Over a real socket, as a sender writes it: AA with the control id, not
+    AR missing_control_id."""
+    payloads = [
+        msg(PID, ORC_NW, OBR, control_id=f"E{n}").decode().replace("\r", blank, 1).encode()
+        for n, blank in enumerate(["\r\r", "\r\n\r\n", "\r\r\r"])
+    ]
+
+    async def run() -> list[bytes]:
+        server = await serve("127.0.0.1", 0, pipeline.handle_frame, pipeline.handle_junk)
+        port = server.sockets[0].getsockname()[1]
+        try:
+            return await send_messages("127.0.0.1", port, payloads)
+        finally:
+            server.close()
+            await server.wait_closed()
+
+    acks = asyncio.run(run())
+    assert [ack_fields(a.decode()) for a in acks] == [("AA", "E0"), ("AA", "E1"), ("AA", "E2")]
+    assert quarantine_summary(pipeline.conn) == {}
+
+
+@pytest.mark.parametrize("join", sorted(TWO_MESSAGE_JOINS))
+def test_two_messages_in_one_frame_are_ar_parse_error(pipeline, join):
+    """Read as one, the second message's report text would join the first's."""
+    first = msg(PID, "ORC|RE|PL1|FIL1", obr(status="F"), "OBX|1|TX|I||A.", msg_type="ORU^R01")
+    second = first.replace(b"|C1|", b"|C2|").replace(b"||A.", b"||B.")
+    joined = TWO_MESSAGE_JOINS[join](first.decode(), second.decode())
+    ack = pipeline.handle_bytes(joined.encode())
+    assert ack_fields(ack) == ("AR", "C1")  # the first MSH-10, read as on a parse error
+    assert quarantine_summary(pipeline.conn) == {"parse_error": 1}
+    assert pipeline.conn.execute("SELECT COUNT(*) FROM reports").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("join", sorted(BATCH_LED_JOINS))
+def test_a_batch_header_first_does_not_hide_a_second_message(pipeline, join):
+    """BHS or FHS first: no MSH-10 the ACK can echo, so UNKNOWN; nothing stored."""
+    first = msg(PID, "ORC|RE|PL1|FIL1", obr(status="F"), "OBX|1|TX|I||A.", msg_type="ORU^R01")
+    second = first.replace(b"|C1|", b"|C2|").replace(b"||A.", b"||B.")
+    joined = BATCH_LED_JOINS[join](first.decode(), second.decode())
+    ack = pipeline.handle_bytes(joined.encode())
+    assert ack_fields(ack) == ("AR", "UNKNOWN")
+    assert quarantine_summary(pipeline.conn) == {"parse_error": 1}
+    assert pipeline.conn.execute("SELECT COUNT(*) FROM reports").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("join", ["no_cr", "bom", "nul", "mixed_no_cr", "mixed_bom", "sep_nul"])
+def test_a_second_message_on_the_msh_line_still_answers_with_the_first_control_id(pipeline, join):
+    """The first message is only its MSH, so the junction is on that line."""
+    first = msg(msg_type="ORU^R01")
+    second = msg(PID, "ORC|RE|PL1|FIL1", obr(status="F"), msg_type="ORU^R01", control_id="C2")
+    joined = TWO_MESSAGE_JOINS[join](first.decode(), second.decode())
+    assert joined.startswith("MSH|^~") and joined.count("MSH") == 2
+    assert ack_fields(pipeline.handle_bytes(joined.encode())) == ("AR", "C1")
+    assert quarantine_summary(pipeline.conn) == {"parse_error": 1}
+
+
+def test_the_listener_refuses_joined_messages_with_mixed_encoding_over_a_socket(pipeline):
+    """A BOM, NUL or missing CR before a second MSH whose MSH-2 differs: AR
+    with the first control id on the wire, and nothing stored."""
+    first = msg(PID, "ORC|RE|PL1|FIL1", obr(status="F"), "OBX|1|TX|I||A.", msg_type="ORU^R01")
+    second = first.replace(b"|C1|", b"|C2|").replace(b"||A.", b"||B.")
+    payloads = [
+        TWO_MESSAGE_JOINS[join](first.decode(), second.decode()).encode()
+        for join in ("mixed_bom", "mixed_nul", "mixed_no_cr", "sep_bom")
+    ]
+
+    async def run() -> list[bytes]:
+        server = await serve("127.0.0.1", 0, pipeline.handle_frame, pipeline.handle_junk)
+        port = server.sockets[0].getsockname()[1]
+        try:
+            return await send_messages("127.0.0.1", port, payloads)
+        finally:
+            server.close()
+            await server.wait_closed()
+
+    acks = asyncio.run(run())
+    assert [ack_fields(a.decode()) for a in acks] == [("AR", "C1")] * 4
+    assert quarantine_summary(pipeline.conn) == {"parse_error": 4}
+    assert pipeline.conn.execute("SELECT COUNT(*) FROM reports").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("where", sorted(BEFORE_MSH))
+def test_whitespace_before_an_msh_does_not_hide_a_second_message(pipeline, where):
+    lead, gap = BEFORE_MSH[where]
+    first = msg(PID, "ORC|RE|PL1|FIL1", obr(status="F"), "OBX|1|TX|I||A.", msg_type="ORU^R01")
+    second = first.replace(b"|C1|", b"|C2|").replace(b"||A.", b"||B.")
+    ack = pipeline.handle_bytes(lead.encode() + first + gap.encode() + second)
+    assert ack_fields(ack) == ("AR", "C1")
+    assert quarantine_summary(pipeline.conn) == {"parse_error": 1}
+    assert pipeline.conn.execute("SELECT COUNT(*) FROM reports").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("raw", ONLY_TERMINATORS)
+def test_a_message_of_only_terminators_is_ar_parse_error(pipeline, raw):
+    ack = pipeline.handle_bytes(raw.encode())
+    assert ack_fields(ack) == ("AR", "UNKNOWN")
+    assert quarantine_summary(pipeline.conn) == {"parse_error": 1}
 
 
 def test_duplicate_control_id_reacked_once_stored(pipeline):
@@ -410,3 +549,29 @@ def test_placer_falls_back_to_obr2(pipeline):
     raw = msg(PID, "ORC|NW||FIL1||||||20261007093000", OBR, control_id="C9")
     assert ack_fields(pipeline.handle_bytes(raw))[0] == "AA"
     assert pipeline.conn.execute("SELECT placer_order_id FROM orders").fetchone()[0] == "PL1"
+
+
+@pytest.mark.parametrize(
+    ("wrap", "expected_id"),
+    [
+        (lambda t: "BHS|^~\\&|X\r" + t, "UNKNOWN"),
+        (lambda t: "FHS|^~\\&|X\r" + t, "UNKNOWN"),
+        (lambda t: t + "BTS|1\r", "C1"),
+        (lambda t: t + "FTS|1\r", "C1"),
+        (lambda t: "\ufeff" + t, "UNKNOWN"),
+        (lambda t: "\x00" + t, "UNKNOWN"),
+        (lambda t: t.replace("PID|", "P\x00D|", 1), "C1"),
+        (lambda t: t.replace("MSH|", "msh|", 1), "UNKNOWN"),
+        (lambda t: t.replace("MSH|", "MSH |", 1), "UNKNOWN"),
+    ],
+    ids=["bhs", "fhs", "bts", "fts", "bom", "nul", "nul_in_id", "lowercase_msh", "space_after_msh"],
+)
+def test_one_message_with_a_wrapper_or_a_bad_segment_id_is_ar_parse_error(
+    pipeline, wrap, expected_id
+):
+    """The AR echoes the first MSH-10 where the MSH line is readable."""
+    good = msg(PID, "ORC|RE|PL1|FIL1", obr(status="F"), "OBX|1|TX|I||A.", msg_type="ORU^R01")
+    ack = pipeline.handle_bytes(wrap(good.decode()).encode())
+    assert ack_fields(ack) == ("AR", expected_id)
+    assert quarantine_summary(pipeline.conn) == {"parse_error": 1}
+    assert pipeline.conn.execute("SELECT COUNT(*) FROM reports").fetchone()[0] == 0

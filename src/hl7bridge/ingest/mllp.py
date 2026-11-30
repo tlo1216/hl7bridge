@@ -38,7 +38,7 @@ from .parser import (
     control_id_of,
     get_segment_count,
     normalize_control_id,
-    parse_hl7,
+    parse_reply,
     raw_field,
 )
 
@@ -698,7 +698,7 @@ def check_ack(payload: bytes, ack: bytes) -> None:
         raise AckProtocolError("the reply does not start with an MSH segment")
     try:
         # Bytes that are not UTF-8 stay distinct (surrogates), never equal.
-        message = parse_hl7(ack.decode("utf-8", errors="surrogateescape"))
+        message = parse_reply(ack.decode("utf-8", errors="surrogateescape"))
         if get_segment_count(message, "MSH") != 1:
             raise AckProtocolError("the reply does not hold exactly one MSH segment")
         if bounded_field(message, "MSH-9") != "ACK":

@@ -36,6 +36,14 @@ from hl7bridge.ingest.direct import (
 )
 from hl7bridge.v2fhir.tables import V2_0203
 
+from ..blanklines import (
+    BATCH_LED_JOINS,
+    BEFORE_MSH,
+    ONLY_TERMINATORS,
+    TWO_MESSAGE_JOINS,
+    VARIANTS,
+    with_blank_lines,
+)
 from ..fakefhir import FakeFhir
 
 BASE = "http://fhir.test/fhir"
@@ -257,6 +265,68 @@ def test_the_same_bytes_twice_are_one_write(lab):
     sent = len(lab.server.transactions)
     assert lab.send(text) == ("AA", "")
     assert len(lab.server.transactions) == sent
+
+
+@pytest.mark.parametrize("variant", sorted(VARIANTS))
+def test_empty_segment_lines_are_skipped(registry, tmp_path, lab, variant):
+    clean = lab.oru()
+    assert lab.send(with_blank_lines(variant, clean)) == ("AA", "")
+    assert body_hash(with_blank_lines(variant, clean)) == body_hash(clean)
+    # The message without the empty lines is the same message: no new write.
+    sent = len(lab.server.transactions)
+    assert lab.send(clean) == ("AA", "")
+    assert len(lab.server.transactions) == sent
+    # And the server holds what the message without them writes.
+    server = FakeFhir()
+    server._write("Patient", "p1", _patient())
+    (tmp_path / "ref").mkdir()
+    reference = Lab(registry, server, tmp_path / "ref")
+    assert reference.send(clean) == ("AA", "")
+    assert lab.server.data == server.data
+
+
+def test_empty_lines_never_hide_a_changed_message(lab):
+    clean = lab.oru()
+    assert lab.send(clean) == ("AA", "")
+    sent = len(lab.server.transactions)
+    # The resend with empty lines is the same message, in this order too ...
+    assert lab.send(with_blank_lines("cr_cr_every_line", clean)) == ("AA", "")
+    # ... and a changed one is still a conflict, empty lines or not.
+    changed = with_blank_lines("cr_cr_after_msh", clean.replace("5.4", "5.9"))
+    assert lab.send(changed) == ("AE", "control_id_conflict: MSH-10")
+    assert len(lab.server.transactions) == sent
+
+
+@pytest.mark.parametrize("join", sorted(TWO_MESSAGE_JOINS))
+def test_two_messages_in_one_frame_are_ar_parse_error(lab, join):
+    sent = len(lab.server.transactions)
+    text = TWO_MESSAGE_JOINS[join](lab.orm(), lab.a04())
+    assert lab.send(text) == ("AR", "parse_error: payload is not parseable as HL7 v2")
+    assert len(lab.server.transactions) == sent
+
+
+@pytest.mark.parametrize("join", sorted(BATCH_LED_JOINS))
+def test_a_batch_header_first_does_not_hide_a_second_message(lab, join):
+    sent = len(lab.server.transactions)
+    text = BATCH_LED_JOINS[join](lab.orm(), lab.a04())
+    assert lab.send(text) == ("AR", "parse_error: payload is not parseable as HL7 v2")
+    assert len(lab.server.transactions) == sent
+
+
+@pytest.mark.parametrize("where", sorted(BEFORE_MSH))
+def test_whitespace_before_an_msh_does_not_hide_a_second_message(lab, where):
+    lead, gap = BEFORE_MSH[where]
+    sent = len(lab.server.transactions)
+    assert lab.send(lead + lab.orm() + gap + lab.a04()) == (
+        "AR",
+        "parse_error: payload is not parseable as HL7 v2",
+    )
+    assert len(lab.server.transactions) == sent
+
+
+@pytest.mark.parametrize("raw", ONLY_TERMINATORS)
+def test_a_message_of_only_terminators_is_ar_parse_error(lab, raw):
+    assert lab.send(raw) == ("AR", "parse_error: payload is not parseable as HL7 v2")
 
 
 def test_a_changed_message_under_the_same_control_id_is_a_conflict(lab):
@@ -761,3 +831,20 @@ def test_a_commit_in_flight_at_shutdown_still_gets_its_log_row(
     assert rc == 0
     assert "\rMSA|AA|" in ack
     assert rows == [("AA", COMMITTED)]
+
+
+@pytest.mark.parametrize(
+    "wrap",
+    [
+        lambda t: "BHS|^~\\&|X\r" + t,
+        lambda t: t + "FTS|1\r",
+        lambda t: "\ufeff" + t,
+        lambda t: "\x00" + t,
+        lambda t: t.replace("PID|", "P\x00D|", 1),
+    ],
+    ids=["bhs", "fts", "bom", "nul", "nul_in_id"],
+)
+def test_one_message_with_a_wrapper_or_a_bad_segment_id_is_ar_parse_error(lab, wrap):
+    sent = len(lab.server.transactions)
+    assert lab.send(wrap(lab.orm())) == ("AR", "parse_error: payload is not parseable as HL7 v2")
+    assert len(lab.server.transactions) == sent

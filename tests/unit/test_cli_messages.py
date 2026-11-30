@@ -22,6 +22,7 @@ from hl7bridge.ingest import mllp as mllp_module
 from hl7bridge.profiles import BUNDLED_PROFILES, SAMPLES_DIR
 from hl7bridge.store import connect
 
+from ..blanklines import TWO_MESSAGE_JOINS
 from ..fakefhir import FakeFhir
 from .test_cli import _Listener, clean_env, restore_logging  # noqa: F401  autouse fixtures
 
@@ -29,6 +30,9 @@ REPO = Path(__file__).resolve().parents[2]
 GOLDEN = REPO / "tests" / "golden" / "explain"
 ORU = SAMPLES_DIR / "14_hospa_oru_r01_structured.hl7"
 A04 = SAMPLES_DIR / "01_hospa_adt_a04.hl7"
+CRLF, CR, LF = chr(13) + chr(10), chr(13), chr(10)
+# Joins that leave no segment line starting with MSH for the second message.
+JOINS_SPLIT_AS_ONE = sorted(j for j in TWO_MESSAGE_JOINS if not j.startswith("cr"))
 
 
 def _stdin(monkeypatch, data: bytes) -> None:
@@ -559,6 +563,44 @@ def test_to_fhir_names_messages_in_a_batch_file(tmp_path, capsys):
     capsys.readouterr()
 
 
+@pytest.mark.parametrize("join", JOINS_SPLIT_AS_ONE)
+def test_to_fhir_refuses_two_messages_that_split_messages_keeps_as_one(tmp_path, capsys, join):
+    """No segment starts with MSH for the second message, so the file splits
+    into one, or a segment with no valid id refuses it whole; either way it is
+    refused instead of mapped as one message."""
+    first, second = (
+        p.read_bytes().decode("utf-8").replace("\r\n", "\r").replace("\n", "\r") for p in (A04, ORU)
+    )
+    text = TWO_MESSAGE_JOINS[join](first, second)
+    batch = tmp_path / "joined.hl7"
+    batch.write_bytes(text.encode("utf-8"))
+    assert cli.main(["to-fhir", str(batch), "--out", str(tmp_path / "o")]) == EXIT_FINDINGS
+    assert "not parseable as HL7 v2" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("join", JOINS_SPLIT_AS_ONE)
+def test_explain_refuses_the_same_joined_pair_as_to_fhir(tmp_path, capsys, join):
+    """explain, to-fhir, send and lint agree: a pair joined without a new
+    segment line is not one message to read, whether or not it shows."""
+    first, second = (
+        p.read_bytes().decode("utf-8").replace(CRLF, CR).replace(LF, CR) for p in (A04, ORU)
+    )
+    text = TWO_MESSAGE_JOINS[join](first, second)
+    batch = tmp_path / "joined.hl7"
+    batch.write_bytes(text.encode("utf-8"))
+    assert cli.main(["explain", str(batch)]) == EXIT_FINDINGS
+    captured = capsys.readouterr()
+    assert "error: joined.hl7: not parseable as HL7 v2" in captured.err
+    assert captured.out == ""
+
+
+def test_explain_still_shows_each_message_of_a_file(tmp_path, capsys):
+    batch = tmp_path / "two.hl7"
+    batch.write_bytes(A04.read_bytes() + ORU.read_bytes())
+    assert cli.main(["explain", str(batch)]) == EXIT_OK
+    assert "== two.hl7 message 2" in capsys.readouterr().out
+
+
 def test_to_fhir_errors_never_quote_the_message(tmp_path, capsys, caplog):
     canary = "CANARY0077"
     path = tmp_path / "a.hl7"
@@ -727,3 +769,277 @@ def test_to_fhir_post_sends_nothing_when_no_message_maps(tmp_path, monkeypatch, 
     assert rc == EXIT_FINDINGS
     assert server.posted == []
     capsys.readouterr()
+
+
+_WRAPPER_TEXT = "batch and file wrappers (BHS, BTS, FHS, FTS) are not supported"
+
+
+def _wrapped_file(tmp_path, batch: str, bad_id: str = "") -> str:
+    body = A04.read_bytes().decode().replace("\r\n", "\r").replace("\n", "\r")
+    text = f"{batch}|^~\\&|SENDER\r" + body if batch else body
+    if bad_id:
+        text = text.replace("PID|", bad_id + "|", 1)
+    path = tmp_path / "wrapped.hl7"
+    path.write_bytes(text.encode("utf-8"))
+    return str(path)
+
+
+@pytest.mark.parametrize("batch", ["BHS", "FHS", "BTS", "FTS"])
+def test_every_command_refuses_a_batch_or_file_wrapper_the_same_way(tmp_path, capsys, batch):
+    """explain, to-fhir, send and lint agree: one clear error, nothing read."""
+    path = _wrapped_file(tmp_path, batch)
+    assert cli.main(["explain", path]) == EXIT_FINDINGS
+    captured = capsys.readouterr()
+    assert _WRAPPER_TEXT in captured.err and captured.out == ""
+    assert cli.main(["to-fhir", path, "--out", str(tmp_path / "o")]) == EXIT_FINDINGS
+    assert _WRAPPER_TEXT in capsys.readouterr().err
+    assert not (tmp_path / "o").exists() or not list((tmp_path / "o").iterdir())
+    assert cli.main(["send", path]) == EXIT_USAGE
+    err = capsys.readouterr().err
+    assert _WRAPPER_TEXT in err and "Nothing sent." in err
+    assert cli.main(["lint", path]) == EXIT_FINDINGS
+    assert _WRAPPER_TEXT in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("bad_id", ["\x00PID", "pid", "PID ", "P\x00D", "PIDX", " PID"])
+def test_every_command_refuses_a_segment_with_no_valid_id_the_same_way(tmp_path, capsys, bad_id):
+    path = _wrapped_file(tmp_path, "", bad_id)
+    reason = "does not start with a segment id"
+    assert cli.main(["explain", path]) == EXIT_FINDINGS
+    assert reason in capsys.readouterr().err
+    assert cli.main(["to-fhir", path, "--out", str(tmp_path / "o")]) == EXIT_FINDINGS
+    assert "not parseable as HL7 v2" in capsys.readouterr().err
+    # send reports the frame and does not send it; nothing else is in the file.
+    assert cli.main(["send", path]) == EXIT_FINDINGS
+    out = capsys.readouterr().out
+    assert reason in out and "not sent" in out and "sent 0 message(s)" in out
+    assert cli.main(["lint", path]) == EXIT_FINDINGS
+    assert reason in capsys.readouterr().out
+
+
+def _file_of_three(tmp_path, middle: str, *, second_separator: str = "") -> Path:
+    first, third = (p.read_bytes().decode().replace(CRLF, CR).replace(LF, CR) for p in (A04, ORU))
+    text = first + middle + third
+    if second_separator:
+        text = first + middle.replace("|", second_separator) + third
+    path = tmp_path / "three.hl7"
+    path.write_bytes(text.encode("utf-8"))
+    return path
+
+
+def _final_with_a_raw_line_break() -> str:
+    final = (SAMPLES_DIR / "03_hospa_oru_r01_final.hl7").read_bytes().decode()
+    broken = final.replace("Synthetic sample report. ", "Synthetic sample report." + LF + " ")
+    assert broken != final
+    return broken
+
+
+def test_one_bad_message_of_a_file_does_not_refuse_the_others(tmp_path, capsys):
+    """As before the segment-id check: each message of a file stands alone."""
+    path = _file_of_three(tmp_path, _final_with_a_raw_line_break())
+    assert cli.main(["explain", str(path)]) == EXIT_FINDINGS
+    captured = capsys.readouterr()
+    assert "three.hl7 message 2: not parseable as HL7 v2" in captured.err
+    assert "three.hl7 message 1" in captured.out and "three.hl7 message 3" in captured.out
+    out = tmp_path / "o"
+    assert cli.main(["to-fhir", str(path), "--out", str(out)]) == EXIT_FINDINGS
+    assert sorted(p.name for p in out.iterdir()) == ["three-1.json", "three-3.json"]
+    assert "1 of 3 message(s) could not be mapped" in capsys.readouterr().err
+
+
+def test_one_bad_message_of_a_file_is_the_only_one_to_fail_with_skip_failures(
+    tmp_path, monkeypatch, capsys
+):
+    server = _TransactionServer()
+    _patch(monkeypatch, server)
+    path = _file_of_three(tmp_path, _final_with_a_raw_line_break())
+    base = ["--post", "--fhir-base", "http://fhir.test/fhir"]
+    assert cli.main(["to-fhir", str(path), *base]) == EXIT_FINDINGS
+    assert server.posted == []
+    assert cli.main(["to-fhir", str(path), *base, "--skip-failures"]) == EXIT_FINDINGS
+    assert len(server.posted) == 2
+    capsys.readouterr()
+
+
+def test_send_reports_the_bad_frame_and_sends_the_others(tmp_path, capsys):
+    path = _file_of_three(tmp_path, _final_with_a_raw_line_break())
+    with _Listener(tmp_path / "s.db") as listener:
+        rc = cli.main(["send", str(path), "--port", str(listener.port)])
+    out = capsys.readouterr().out
+    assert rc == EXIT_FINDINGS
+    assert "three.hl7 message 2: not sent, not parseable as HL7 v2: segment" in out
+    assert "sent 2 message(s)" in out and "got 2 ACK(s)" in out
+    conn = connect(tmp_path / "s.db")
+    types = [r[0] for r in conn.execute("SELECT message_type FROM messages ORDER BY id")]
+    conn.close()
+    assert types == ["ADT^A04", "ORU^R01"]
+
+
+def test_a_file_of_a_bar_message_then_a_hash_message_is_read_per_message(tmp_path, capsys):
+    """Each message is checked with its own field separator, as it was sent."""
+    middle = ORU.read_bytes().decode().replace(CRLF, CR).replace(LF, CR)
+    middle = middle.replace("SMPA0005", "SMPA0099")
+    path = _file_of_three(tmp_path, middle, second_separator="#")
+    assert cli.main(["explain", str(path)]) == EXIT_OK
+    out = tmp_path / "o"
+    capsys.readouterr()
+    assert cli.main(["to-fhir", str(path), "--out", str(out)]) == EXIT_OK
+    assert len(list(out.iterdir())) == 3
+    capsys.readouterr()
+    with _Listener(tmp_path / "s.db") as listener:
+        rc = cli.main(["send", str(path), "--port", str(listener.port)])
+    sent = capsys.readouterr().out
+    assert "not sent" not in sent and "sent 3 message(s)" in sent, (rc, sent)
+
+
+def test_a_wrapper_anywhere_in_a_file_refuses_the_whole_file(tmp_path, capsys):
+    path = _file_of_three(tmp_path, "BTS|1" + CR)
+    assert cli.main(["explain", str(path)]) == EXIT_FINDINGS
+    captured = capsys.readouterr()
+    assert _WRAPPER_TEXT in captured.err and captured.out == ""
+    assert cli.main(["send", str(path)]) == EXIT_USAGE
+    assert "Nothing sent." in capsys.readouterr().err
+
+
+def test_a_value_that_looks_like_a_header_does_not_refuse_two_valid_messages(tmp_path, capsys):
+    """``ZMD|MSH|!@#$|`` is a legal ZMD value (the header shape with no message
+    type at MSH-9). Both messages are explained, mapped and sent, as in 0.6.0."""
+    first = A04.read_bytes().decode().replace(CRLF, CR).replace(LF, CR)
+    second = ORU.read_bytes().decode().replace(CRLF, CR).replace(LF, CR)
+    path = tmp_path / "zmd.hl7"
+    path.write_bytes((first + "ZMD|MSH|!@#$|" + CR + second).encode("utf-8"))
+    assert cli.main(["explain", str(path)]) == EXIT_OK
+    captured = capsys.readouterr()
+    assert "zmd.hl7 message 1" in captured.out and "zmd.hl7 message 2" in captured.out
+    assert captured.err == ""
+    out = tmp_path / "o"
+    assert cli.main(["to-fhir", str(path), "--out", str(out)]) == EXIT_OK
+    assert sorted(p.name for p in out.iterdir()) == ["zmd-1.json", "zmd-2.json"]
+    capsys.readouterr()
+    with _Listener(tmp_path / "s.db") as listener:
+        rc = cli.main(["send", str(path), "--port", str(listener.port)])
+    sent = capsys.readouterr().out
+    assert rc == EXIT_OK and "not sent" not in sent and "sent 2 message(s)" in sent
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "control_id"),
+    [
+        ("|HL7BRIDGE|HUB|", "|MSH|!@#$|", None),  # MSH-5 and MSH-6
+        ("|SMPA0001|", "|SMPA0001MSH|!@#$|", "SMPA0001MSH"),  # inside the id
+    ],
+    ids=["in MSH-5 and MSH-6", "inside MSH-10"],
+)
+def test_send_reads_the_control_id_of_a_header_with_a_header_shaped_value(
+    tmp_path, capsys, old, new, control_id
+):
+    """The header ``MSH|!@#$`` in a field is a value, not a second message: the
+    listener answers AA with MSH-10 and ``send`` reads it back, with both
+    ``--expect`` forms."""
+    text = A04.read_bytes().decode().replace(CRLF, CR).replace(LF, CR)
+    head, rest = text.split(CR, 1)
+    assert old in head
+    path = tmp_path / "shaped.hl7"
+    path.write_bytes((head.replace(old, new, 1) + CR + rest).encode("utf-8"))
+    with _Listener(tmp_path / "s.db") as listener:
+        rc = cli.main(["send", str(path), "--port", str(listener.port)])
+        out = capsys.readouterr().out
+        assert rc == EXIT_OK and "sent 1 message(s)" in out and "not sent" not in out, out
+        rc = cli.main(["send", str(path), "--port", str(listener.port), "--expect", "AE"])
+        assert rc == EXIT_FINDINGS, capsys.readouterr().out
+    if control_id:
+        conn = connect(tmp_path / "s.db")
+        ids = [r[0] for r in conn.execute("SELECT control_id FROM messages")]
+        conn.close()
+        assert ids == [control_id]
+
+
+def test_send_with_a_negative_expect_sends_a_message_the_checks_would_hold_back(tmp_path, capsys):
+    """``--expect AE`` or ``AR`` tests a receiver's refusal, so the message goes
+    on the wire: the listener's answer is what is checked. With the default
+    (AA) the same file is reported and not sent."""
+    path = _wrapped_file(tmp_path, "", "pid")
+    with _Listener(tmp_path / "s.db") as listener:
+        rc = cli.main(["send", path, "--port", str(listener.port), "--expect", "AR"])
+        out = capsys.readouterr().out
+        assert rc == EXIT_OK, out
+        assert "sent 1 message(s)" in out and "got 1 ACK(s)" in out
+        assert "  expected AR: 1 of 1\n" in out
+        rc = cli.main(["send", path, "--port", str(listener.port)])
+        out = capsys.readouterr().out
+    assert rc == EXIT_FINDINGS
+    assert "not sent, not parseable as HL7 v2" in out and "sent 0 message(s)" in out
+
+
+def test_send_with_a_negative_expect_still_refuses_a_wrapper_and_a_missing_control_id(
+    tmp_path, capsys
+):
+    path = _wrapped_file(tmp_path, "BHS")
+    assert cli.main(["send", path, "--expect", "AE"]) == EXIT_USAGE
+    assert "Nothing sent." in capsys.readouterr().err
+    no_id = tmp_path / "noid.hl7"
+    no_id.write_bytes(b"MSH|^~\\&|A|B|C|D|20261014||ADT^A04||P|2.5\rPID|1\r")
+    assert cli.main(["send", str(no_id), "--expect", "AE"]) == EXIT_USAGE
+    assert "no usable MSH-10" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("middle", "sent"),
+    [
+        ("MSH|^~\\&|A|B|C|D|20261014||ADT^A04||P|2.5" + CR + "NTE |x" + CR, 2),
+        ("MSH |^~\\&|" + CR, 1),  # not a new message: message 1 holds it and is refused
+    ],
+    ids=["a refused message with no control id", "MSH then a space"],
+)
+def test_a_refused_message_is_not_read_for_its_control_id(tmp_path, capsys, middle, sent):
+    """Only a frame that will be sent needs a control id: one the listener would
+    refuse is reported and the other messages go (exit 1, not 2)."""
+    path = _file_of_three(tmp_path, middle)
+    with _Listener(tmp_path / "s.db") as listener:
+        rc = cli.main(["send", str(path), "--port", str(listener.port)])
+    out = capsys.readouterr().out
+    assert rc == EXIT_FINDINGS, out
+    assert "not sent, not parseable as HL7 v2" in out
+    assert f"sent {sent} message(s)" in out and f"got {sent} ACK(s)" in out
+
+
+_CONTINUATIONS = ["MSHIP ", "MSH: note ", "MSH\x00x ", "MSH\x7fx ", "MSH|^~&| "]
+
+
+@pytest.mark.parametrize("lead", _CONTINUATIONS, ids=lambda v: ascii(v))
+def test_a_line_that_is_not_a_full_header_is_not_a_new_message(tmp_path, monkeypatch, capsys, lead):
+    """After a raw line break in a value, ``MSHIP ...``, ``MSH: note``, MSH and
+    a NUL or DEL, or MSH with too few encoding characters is a continuation
+    line: it stays in its message, which is refused alone, in every command."""
+    broken = _final_with_a_raw_line_break().replace(LF + " ", LF + lead)
+    assert lead in broken
+    path = _file_of_three(tmp_path, broken)
+    text = path.read_bytes().decode()
+    assert len(split_messages(text)) == 3
+    assert cli.main(["explain", str(path)]) == EXIT_FINDINGS
+    captured = capsys.readouterr()
+    assert "three.hl7 message 2: not parseable as HL7 v2" in captured.err
+    assert "three.hl7 message 3: " not in captured.err and "three.hl7 message 4" not in captured.err
+    out = tmp_path / "o"
+    assert cli.main(["to-fhir", str(path), "--out", str(out)]) == EXIT_FINDINGS
+    assert sorted(p.name for p in out.iterdir()) == ["three-1.json", "three-3.json"]
+    capsys.readouterr()
+    server = _TransactionServer()
+    _patch(monkeypatch, server)
+    base = ["--post", "--fhir-base", "http://fhir.test/fhir", "--skip-failures"]
+    assert cli.main(["to-fhir", str(path), *base]) == EXIT_FINDINGS
+    assert len(server.posted) == 2  # the message before and after, none cut short
+    capsys.readouterr()
+    with _Listener(tmp_path / "s.db") as listener:
+        rc = cli.main(["send", str(path), "--port", str(listener.port)])
+    sent = capsys.readouterr().out
+    assert rc == EXIT_FINDINGS
+    assert "three.hl7 message 2: not sent" in sent and "sent 2 message(s)" in sent
+
+
+def test_to_fhir_names_the_segment_of_a_refused_message(tmp_path, capsys):
+    path = _wrapped_file(tmp_path, "", "pid")
+    assert cli.main(["to-fhir", path, "--out", str(tmp_path / "o")]) == EXIT_FINDINGS
+    err = capsys.readouterr().err
+    assert "wrapped.hl7: not parseable as HL7 v2: segment 3 does not start with a segment id" in err
+    assert "ZZZ" not in err  # no value of the message
