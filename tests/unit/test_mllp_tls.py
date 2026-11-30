@@ -2745,3 +2745,62 @@ def test_msa1_must_be_exactly_one_ack_code(msa1):
     with pytest.raises(AckProtocolError, match="MSA-1"):
         mllp.check_ack(MSG, _HEADER + b"MSA|" + msa1 + b"|SMPA0001\r")
     mllp.check_ack(MSG, _HEADER + b"MSA|AA|SMPA0001\r")
+
+
+def test_an_ack_with_an_empty_segment_line_is_read():
+    mllp.check_ack(MSG, _HEADER + b"\r\nMSA|AA|SMPA0001\r\r")
+    with pytest.raises(AckProtocolError, match="exactly one MSH"):
+        mllp.check_ack(MSG, _HEADER + b"\r" + _HEADER + b"MSA|AA|SMPA0001\r")
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        b"MSA|AR|SMPA0001|bad header MSH|^~\\&|X rejected\r",
+        b"MSA|AR|SMPA0001\rERR|MSH|^~\\&|X\r",
+        b"MSA|AA|SMPA0001\rNTE|1||MSH|^~\\&|X\r",
+        b"ZMD|MSH|!@#$|\rMSA|AE|SMPA0001\r",
+    ],
+    ids=["msa3", "err", "aa_later_segment", "zmd"],
+)
+def test_a_reply_quoting_an_unescaped_msh_header_is_read(tail):
+    """The reply is read as sent: the second-message rule is for what hl7bridge
+    takes in, not for a third party's ACK text."""
+    mllp.check_ack(MSG, _HEADER + tail)
+
+
+def test_check_ack_reads_the_code_of_a_reply_with_a_header_like_segment():
+    view = cli._read_ack(_HEADER + b"ZMD|MSH|!@#$|\rMSA|AE|C1\r")
+    assert view.code == "AE"
+    assert cli._read_ack(_HEADER + b"MSA|AA|C1\rNTE|1||MSH|^~\\&|X\r").code == "AA"
+
+
+@pytest.mark.parametrize(
+    ("msg", "control_id"),
+    [
+        (b"MSH|^~\\&|A|MSH|!@#$|D|2026||ADT^A04|C1|P|2.5\rPID|1\r", b"C1"),
+        (b"MSH|^~\\&|A|B|C|D|E||ADT^A04|C1MSH|!@#$|2.5\rPID|1\r", b"C1MSH"),
+    ],
+)
+def test_check_ack_reads_the_msh_10_of_a_header_with_a_header_shaped_value(msg, control_id):
+    """``MSH|!@#$`` in a field is a value: the id the listener echoes is the
+    one check_ack wants, not a shorter or an empty one."""
+    mllp.check_ack(msg, _HEADER + b"MSA|AA|" + control_id + b"\r")
+    with pytest.raises(AckProtocolError, match="MSA-2"):
+        mllp.check_ack(msg, _HEADER + b"MSA|AA|OTHER\r")
+
+
+def test_a_nak_quoting_an_escaped_msh_header_is_read():
+    mllp.check_ack(MSG, _HEADER + b"MSA|AR|SMPA0001|bad header MSH\\F\\^~\\E\\T\\ rejected\r")
+
+
+@pytest.mark.parametrize(
+    "text", ["MSH@#$%!@", "MSH/++++/AAA", "12345^^^MSH|^^^^|DOE", "|****|", "MSHのセグメントの"]
+)
+def test_a_nak_quoting_text_that_only_looks_like_a_header_is_read(text):
+    mllp.check_ack(MSG, _HEADER + b"MSA|AE|SMPA0001|" + text.encode() + b"\r")
+
+
+def test_check_ack_reads_the_reply_only_not_the_payload_it_answers():
+    """Whether a payload is one valid message is decided before it is sent."""
+    mllp.check_ack(MSG + b"FTS|1" + b"\r", _HEADER + b"MSA|AA|SMPA0001\r")

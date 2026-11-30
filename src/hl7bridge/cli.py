@@ -81,7 +81,18 @@ from .ingest.mllp import (
     server_ssl_context,
     shutdown_server,
 )
-from .ingest.parser import bounded_field, control_id_of, parse_hl7
+from .ingest.parser import (
+    BATCH_REFUSAL,
+    HL7BatchError,
+    HL7RefusedError,
+    bounded_field,
+    check_one_message,
+    check_wrappers,
+    control_id_of,
+    normalize_segments,
+    parse_reply,
+    starts_message,
+)
 from .jsonout import dumps, to_jsonable
 from .lint import lint_directory, render_lint_text
 from .logsafety import NOTICE, configure_logging, printable, safe_url
@@ -398,6 +409,16 @@ def _label(name: str, messages: list[str]) -> list[tuple[str, str]]:
     return [(f"{name} message {n}", text) for n, text in enumerate(messages, start=1)]
 
 
+def _refusal_text(exc: HL7ParseError) -> str:
+    """What a command prints for a message it will not read: the reason of a
+    refusal that names no value, else only that it did not parse."""
+    if isinstance(exc, HL7BatchError):
+        return f"{BATCH_REFUSAL}."
+    if isinstance(exc, HL7RefusedError):
+        return f"not parseable as HL7 v2: {exc}."
+    return "not parseable as HL7 v2."
+
+
 def _labelled_messages(item: _Input) -> list[tuple[str, str]]:
     """(label, text) for each message in a file; a file may hold several."""
     return _label(item.name, split_messages(_decode(item)))
@@ -408,7 +429,12 @@ def cmd_explain(args: argparse.Namespace) -> int:
     documents: list[dict[str, object]] = []
     blocks: list[str] = []
     for item in _inputs(args):
-        labelled = _labelled_messages(item)
+        try:
+            labelled = _labelled_messages(item)
+        except HL7RefusedError as exc:
+            print(f"error: {item.name}: {_refusal_text(exc)}", file=sys.stderr)
+            failed += 1
+            continue
         if not labelled:
             print(f"error: {item.name}: no HL7 segments in it.", file=sys.stderr)
             failed += 1
@@ -416,9 +442,9 @@ def cmd_explain(args: argparse.Namespace) -> int:
         for n, (label, text) in enumerate(labelled, start=1):
             try:
                 views = explain_message(text, show_all=args.all)
-            except HL7ParseError:
-                # The reason is not printed: say what failed, not what was in it.
-                print(f"error: {label}: not parseable as HL7 v2.", file=sys.stderr)
+            except HL7ParseError as exc:
+                # A reason is printed only when it names no value from the message.
+                print(f"error: {label}: {_refusal_text(exc)}", file=sys.stderr)
                 failed += 1
                 continue
             if args.json:
@@ -475,7 +501,14 @@ def cmd_to_fhir(args: argparse.Namespace) -> int:
             failed += 1
             undecodable += 1
             continue
-        jobs.extend(_label(item.name, split_messages(text)) or [(item.name, "")])
+        try:
+            messages = split_messages(text)
+        except HL7RefusedError as exc:
+            print(f"error: {item.name}: {_refusal_text(exc)}", file=sys.stderr)
+            failed += 1
+            undecodable += 1  # counted with the unreadable files: no message of it is mapped
+            continue
+        jobs.extend(_label(item.name, messages) or [(item.name, "")])
     out_dir = Path(args.out) if args.out else None
     if out_dir is None and not args.post and len(jobs) > 1:
         raise UsageError(
@@ -489,6 +522,12 @@ def cmd_to_fhir(args: argparse.Namespace) -> int:
 
     mapped: list[tuple[str, MappedMessage]] = []
     for label, text in jobs:
+        reason = _message_refusal(text)
+        if reason:
+            # The segment position or a fixed reason, as explain prints it.
+            print(f"error: {label}: {reason}", file=sys.stderr)
+            failed += 1
+            continue
         try:
             mapped.append((label, message_to_bundle(text, registry)))
         except MappingError as exc:
@@ -601,7 +640,7 @@ _ACK_CODE = re.compile(r"[A-Z]{2}")
 def _read_ack(raw: bytes) -> _AckView:
     """The ACK fields ``send`` shows. The receiver wrote them, so the code
     must look like an ACK code and the texts lose control characters."""
-    message = parse_hl7(raw.decode("utf-8", errors="replace"))
+    message = parse_reply(raw.decode("utf-8", errors="replace"))
     # Bounded reads: an escape that would expand or cannot be read shows as nothing.
     err_parts = [bounded_field(message, f) or "" for f in ("ERR-3", "ERR-1")]
     code = bounded_field(message, "MSA-1") or ""
@@ -800,25 +839,49 @@ def _transmit(
 
 
 def _split_frames(payload: bytes) -> list[bytes]:
-    """One payload per message: a new message starts at each segment that
-    begins with MSH. Bytes before the first MSH are refused (None)."""
+    """One payload per message: a new message starts at each segment line that
+    ``starts_message`` names. Bytes before the first MSH are refused."""
     segments = [s for s in payload.split(b"\r") if s]
+    # A wrapper belongs to no one message: refuse the payload. Segment ids and a
+    # second header are checked per frame (``_frame_refusal``).
+    check_wrappers([s.decode("utf-8", errors="surrogateescape") for s in segments])
     if not segments:
         return []
     if not segments[0].startswith(b"MSH"):
         raise ValueError("does not start with an MSH segment")
     frames: list[list[bytes]] = []
     for segment in segments:
-        if segment.startswith(b"MSH"):
+        if not frames or starts_message(segment.decode("utf-8", errors="surrogateescape")):
             frames.append([])
         frames[-1].append(segment)
     return [b"\r".join(f) + b"\r" for f in frames]
+
+
+def _message_refusal(text: str) -> str:
+    """Why every command refuses to read one message (a segment with no valid
+    id, a second message in it), or '' when it does not. The text names no
+    value from the message, only a segment's position or a fixed reason."""
+    try:
+        check_one_message(normalize_segments(text))
+    except HL7RefusedError as exc:
+        return _refusal_text(exc)
+    return ""
+
+
+def _frame_refusal(frame: bytes) -> str:
+    """``_message_refusal`` for a frame ``send`` would write: the listener
+    would answer it AR."""
+    return _message_refusal(frame.decode("utf-8", errors="surrogateescape"))
 
 
 def cmd_send(args: argparse.Namespace) -> int:
     _check_host(args)
     tls = _sender_tls(args)  # a bad TLS option fails before any message is read
     outgoing: list[_Outgoing] = []
+    refused: list[tuple[_Outgoing, str]] = []
+    # A receiver's refusal is what --expect AE (or another negative code) tests:
+    # every message goes, the frame check is for a send that expects AA.
+    testing_refusal = args.expect in NEGATIVE_ACK_CODES
     for item in _inputs(args):
         payload, converted = _to_cr(item.data)
         if converted:
@@ -826,6 +889,8 @@ def cmd_send(args: argparse.Namespace) -> int:
         hint = f"hl7bridge lint {item.path}" if item.path else "hl7bridge explain -"
         try:
             frames = _split_frames(payload)
+        except HL7RefusedError as exc:
+            raise UsageError(f"{item.name}: {_refusal_text(exc)} Nothing sent.") from None
         except ValueError:
             raise UsageError(
                 f"{item.name} does not start with an MSH segment; nothing sent.",
@@ -837,11 +902,28 @@ def cmd_send(args: argparse.Namespace) -> int:
         # frame and would read two messages in one frame as one.
         for n, frame in enumerate(frames, start=1):
             label = item.name if len(frames) == 1 else f"{item.name} message {n}"
-            outgoing.append(_Outgoing(label, frame, hint))
+            entry = _Outgoing(label, frame, hint)
+            reason = "" if testing_refusal else _frame_refusal(frame)
+            if reason:
+                refused.append((entry, reason))
+            else:
+                outgoing.append(entry)
+    # A frame with no usable control id still stops the whole send, as before,
+    # but only a frame that will be sent: a refused one is not read for its id.
+    _check_control_ids(outgoing)
     source = STDIN_NAME if _reads_stdin(args) else str(_message_path(args))
+    # A frame the listener would refuse (the checks every command makes) is
+    # reported and not sent; the others go on.
+    for entry, reason in refused:
+        print(f"{entry.label}: not sent, {reason}")
+        print(f"  next: {entry.next_step}")
+    if not outgoing:
+        print(f"sent 0 message(s) from {source}, got 0 ACK(s)")
+        return EXIT_FINDINGS
     # --repeat sends the same bytes again, never restamped: a listener that
     # keys on the control id answers AA and stores nothing new.
-    return _transmit(args, outgoing * args.repeat, source, tls)
+    code = _transmit(args, outgoing * args.repeat, source, tls)
+    return EXIT_FINDINGS if refused else code
 
 
 def _print_send_results(

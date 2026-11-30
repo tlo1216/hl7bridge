@@ -495,6 +495,13 @@ in `tests/unit/test_pipeline.py`; direct mode has its own table in
 Bytes arriving outside MLLP framing get no ACK (nothing addressable) but are
 quarantined as `mllp_junk`.
 
+Segments may end in CR, LF or CR LF. Empty segment lines (a doubled
+terminator such as CR CR) are skipped, a lenient reading of a sender fault
+that holds no data, in the store, direct mode, `to-fhir` and `lint` alike;
+the store keeps the raw text as it was received. A message of nothing but
+terminators, or a frame holding more than one MSH segment (two messages), is
+a `parse_error`.
+
 ## Configuration
 
 Each hospital is one YAML profile. The profile holds everything that
