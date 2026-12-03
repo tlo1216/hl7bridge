@@ -248,13 +248,19 @@ Observations instead.
 
 ## Radiology messages from Synthea: `generate-radiology`
 
-`hl7bridge generate-radiology synthea/output/fhir --hospital WINTEHR --out msgs`
+`hl7bridge generate-radiology synthea/output/fhir --config lab-profiles --hospital SYNLAB --out msgs`
 reads Synthea FHIR R4 Bundles (one file, or every `*.json` under a folder)
 and writes the feed a radiology system would send for each ImagingStudy:
 an `ADT^A04` once per encounter (`ADT^A01` for an inpatient encounter,
 when the profile expects it), an `ORM^O01` new order and an `ORU^R01`
 report. It reads nothing over the network and never looks at the clock:
 the same Bundles, `--seed` and profile give the same bytes.
+
+The bundled hospital profiles do not use Synthea's MRN system, so none of
+them works here as shipped. Copy
+`src/hl7bridge/profiles/examples/synthea-lab.yaml` (mrn system
+`http://hospital.smarthealthit.org`) into a folder such as `lab-profiles`
+and pass that folder with `--config`, as above.
 
 - PID follows the `from-fhir` rules: the MRN only from an identifier under
   the profile's `mrn` system or one `mrn_by_authority` maps (Synthea's MR

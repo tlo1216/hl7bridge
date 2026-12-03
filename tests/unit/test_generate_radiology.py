@@ -172,6 +172,24 @@ def test_the_fixtures_give_the_expected_feed(hospital):
     assert json.loads(run.files[INDEX_NAME]) == run.index
 
 
+def test_the_shipped_synthea_example_profile_works_on_synthea_bundles(tmp_path):
+    """The profile the docs and --help point at must read Synthea's MRNs."""
+    example = (
+        Path(__file__).resolve().parents[2]
+        / "src"
+        / "hl7bridge"
+        / "profiles"
+        / "examples"
+        / "synthea-lab.yaml"
+    )
+    folder = tmp_path / "lab-profiles"
+    folder.mkdir()
+    shutil.copy(example, folder / example.name)
+    hospital = HospitalRegistry.load_dir(folder).by_id["SYNLAB"]
+    run = generate_radiology(FIXTURES, hospital, seed=7)
+    assert (run.bundles, run.studies, run.skipped) == (4, 4, [])
+
+
 def test_every_message_gets_aa_from_the_store_listener(tmp_path, registry):
     run = generate_radiology(FIXTURES, registry.by_id["SYNLAB"], seed=42)
     conn = connect(tmp_path / "store.db")

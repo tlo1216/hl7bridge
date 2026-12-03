@@ -1718,8 +1718,10 @@ COMMANDS: tuple[Command, ...] = (
         "write radiology ADT, ORM and ORU messages from Synthea FHIR Bundles",
         cmd_generate_radiology,
         (
-            "hl7bridge generate-radiology synthea/output/fhir --hospital WINTEHR --out msgs",
-            "hl7bridge generate-radiology patient.json --hospital HOSPA --out msgs --seed 7",
+            "hl7bridge generate-radiology synthea/output/fhir --config lab-profiles"
+            " --hospital SYNLAB --out msgs",
+            "hl7bridge generate-radiology patient.json --config lab-profiles"
+            " --hospital SYNLAB --out msgs --seed 7",
         ),
     ),
     Command(

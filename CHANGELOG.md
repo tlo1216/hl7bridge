@@ -17,6 +17,8 @@ profile format may still change between minor versions.
   its MRN, accession and files. Same input and `--seed` give the same bytes.
   Only message types hl7bridge already accepts are written. `--out` must be a
   new folder: an existing one, even an empty one, is refused.
+  `profiles/examples/synthea-lab.yaml` reads Synthea's MRNs (not loaded by
+  default; copy it into a folder and pass `--config`).
 
 ### Fixed
 

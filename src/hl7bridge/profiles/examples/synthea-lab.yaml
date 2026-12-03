@@ -1,0 +1,26 @@
+# EXAMPLE ONLY. A profile for `generate-radiology` on Synthea output. Synthea
+# puts each Patient's MR identifier under http://hospital.smarthealthit.org,
+# so that is the mrn system here. Copy this file into a profile folder and
+# pass that folder with --config:
+#
+#   hl7bridge generate-radiology synthea/output/fhir --config lab-profiles \
+#     --hospital SYNLAB --out msgs
+hospital_id: SYNLAB
+display_name: Synthea lab (example)
+facility_codes: [SYNLAB]
+accession_field: OBR-3
+timezone: America/New_York
+hl7_version: "2.5.1"
+timestamps_include_offset: true
+expected_message_types: [ADT^A01, ADT^A04, ADT^A08, ORM^O01, ORU^R01]
+procedure_code_system: local
+fhir:
+  patient_policy: match_only
+  identifier_systems:
+    mrn: http://hospital.smarthealthit.org
+    accession: urn:hl7bridge:synlab:accession
+    placer: urn:hl7bridge:synlab:placer
+    visit: urn:hl7bridge:synlab:visit
+    observation: urn:hl7bridge:synlab:observation
+  tag: {system: urn:hl7bridge:tag, code: synthea-lab}
+  allowed_processing_ids: [T, D]
