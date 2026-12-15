@@ -23,7 +23,7 @@ Where the filter is installed:
 
 - ``install_third_party_redaction`` puts it on ``httpx``, ``httpcore`` and
   every logger below them that exists or that httpcore is known to use,
-  and on python-hl7's loggers (named after their module files). A logger
+  and on python-hl7's loggers (named after their module files or modules). A logger
   filter only runs for records created on that exact logger, so the child
   loggers need their own copy. The FHIR client and the HL7 parser call
   this, so a library user with their own handlers is covered.
@@ -160,13 +160,20 @@ HL7_WITHHELD = "python-hl7 diagnostic withheld (it quotes message text)"
 
 
 def hl7_logger_names() -> list[str]:
-    """python-hl7 names its loggers after its module files."""
+    """python-hl7 0.4.x names its loggers after its module files; later
+    releases use the module names (``hl7.util``). Both are listed, so the
+    logger filter is on whichever the installed version uses."""
     try:
         import hl7.containers
         import hl7.util
     except ImportError:  # pragma: no cover
         return []
-    return [hl7.util.__file__, hl7.containers.__file__]
+    return [
+        hl7.util.__file__,
+        hl7.containers.__file__,
+        hl7.util.__name__,
+        hl7.containers.__name__,
+    ]
 
 
 def _is_hl7_record(record: logging.LogRecord) -> bool:

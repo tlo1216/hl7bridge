@@ -1427,6 +1427,39 @@ def test_python_hl7_escape_diagnostics_never_reach_the_log(caplog):
     assert "Traceback" not in caplog.text
 
 
+def test_fake_patient_name_in_a_failing_message_never_reaches_any_log(caplog):
+    """A patient name sitting in the field that makes a message fail stays out
+    of the captured logs and out of every traceback, in library use and
+    through the CLI's handler."""
+    import io
+
+    from hl7bridge.v2fhir import message_to_bundle
+
+    name = "ZQXFAKENAME"
+    text = BAD_ESCAPE_ORU.replace("ZZZSAMPLE^ONE", f"{name}^JANE").replace(
+        HL7_CANARY + "\\XZZ\\", name + "\\XZZ\\"
+    )
+    assert name in text
+    stream = io.StringIO()
+    configure_logging(logging.DEBUG, stream)
+    conn = connect(":memory:")
+    try:
+        with caplog.at_level(logging.DEBUG):
+            IngestPipeline(REGISTRY, conn).handle_bytes(text.encode())
+            with pytest.raises(BridgeError):
+                message_to_bundle(text, REGISTRY)
+    finally:
+        conn.close()
+        logging.getLogger().handlers = [
+            h for h in logging.getLogger().handlers if not getattr(h, "_hl7bridge_handler", False)
+        ]
+    for captured in (caplog.text, stream.getvalue()):
+        assert name not in captured
+        assert "JANE" not in captured
+        assert "Traceback" not in captured
+    assert "withheld" in caplog.text, "nothing logged; test is vacuous"
+
+
 def test_python_hl7_records_are_withheld_by_the_cli_handler(capsys):
     """The CLI's handler filter withholds them too, whatever the logger."""
     configure_logging(logging.DEBUG)
