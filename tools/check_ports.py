@@ -221,7 +221,7 @@ def check_tree(root: Path) -> list[Problem]:
         try:
             text = path.read_text(encoding="utf-8")
         except (UnicodeDecodeError, OSError):
-            continue
+            continue  # binary or unreadable file: nothing to scan for ports
         # Join backslash continuations so a multi-line docker run is one line.
         joined = re.sub(r"\\\r?\n", " ", text)
         for n, line in enumerate(joined.splitlines(), start=1):

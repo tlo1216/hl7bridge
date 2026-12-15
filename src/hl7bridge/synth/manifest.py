@@ -279,7 +279,7 @@ def verify_manifest(out_dir: Path, registry: HospitalRegistry) -> list[str]:
                         parse_hl7_ts(obr22, default_tz=registry.by_id[hosp].tzinfo)
                         check(False, d, "OBR-22 unexpectedly parseable")
                     except TimestampError:
-                        pass
+                        pass  # expected: the seeded OBR-22 must fail to parse
         elif d.category == "parse_error":
             check(
                 any(h == hosp for h, _ in idx.unparseable),
