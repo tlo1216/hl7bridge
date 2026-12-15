@@ -778,6 +778,18 @@ async def _open_connection(
     raise last
 
 
+async def probe_connect(host: str, port: int, timeout_s: float) -> None:
+    """Open a TCP connection to the listener and close it, sending nothing.
+    Raises ``ConnectError`` when it cannot connect within ``timeout_s``."""
+    if not host.strip():
+        raise ValueError("host must not be empty")
+    try:
+        _reader, writer = await asyncio.wait_for(_open_connection(host, port), timeout=timeout_s)
+    except OSError as exc:
+        raise ConnectError(exc) from exc
+    writer.transport.abort()
+
+
 async def send_messages(
     host: str,
     port: int,

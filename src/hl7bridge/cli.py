@@ -78,6 +78,7 @@ from .ingest.mllp import (
     handshake_failures,
     has_control_id,
     log_handshake_total,
+    probe_connect,
     server_ssl_context,
     shutdown_server,
 )
@@ -315,6 +316,52 @@ def cmd_init(args: argparse.Namespace) -> int:
     print(f"  hl7bridge lint {dest / 'samples'}{config}")
     print(f"  hl7bridge demo{config}")
     return EXIT_OK
+
+
+PROBE_MESSAGE = b"MSH|^~\\&|HL7BRIDGE-PROBE|PROBE|||20000101000000||ADT^A01|PROBE0001|P|2.5\r"
+
+
+def cmd_probe(args: argparse.Namespace) -> int:
+    """Health check for an MLLP listener. Exit 0 when it answers (and, with
+    ``--ack``, returns a valid ACK for the probe message), 1 when it answers
+    with something that is not an ACK for the probe, 3 when there is no
+    connection or no answer in time."""
+    _check_host(args)
+    where = f"{args.host}:{args.port}"
+    code = ""
+    try:
+        if args.ack:
+            acks: list[bytes] = []
+            asyncio.run(
+                send_messages(
+                    args.host,
+                    args.port,
+                    [PROBE_MESSAGE],
+                    ack_timeout_s=args.timeout,
+                    acks=acks,
+                )
+            )
+            code = _read_ack(acks[0]).code
+        else:
+            asyncio.run(probe_connect(args.host, args.port, args.timeout))
+    except AckProtocolError as exc:
+        verdict = f"probe: UNHEALTHY {where} answered, not with a valid ACK ({exc.reason})"
+        status = EXIT_FINDINGS
+    except (ConnectError, TimeoutError, ConnectionError, OSError) as exc:
+        reason = type(exc.cause if isinstance(exc, ConnectError) else exc).__name__
+        verdict = f"probe: CANNOT CONNECT {where} ({reason})"
+        status = EXIT_CONNECTION
+    else:
+        detail = f"ACK {code}" if args.ack else "connected"
+        verdict = f"probe: OK {where} ({detail})"
+        status = EXIT_OK
+    if args.json:
+        _print_json(
+            {"ok": status == EXIT_OK, "target": where, "ack": code or None, "verdict": verdict}
+        )
+    else:
+        print(verdict)
+    return status
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
@@ -1768,6 +1815,13 @@ COMMANDS: tuple[Command, ...] = (
         ("hl7bridge synth --out data/synth", "hl7bridge synth --out data/synth --seed 7"),
     ),
     Command(
+        "probe",
+        "Listener",
+        "check that an MLLP listener answers (exit 0 ok, 1 unhealthy, 3 no connection)",
+        cmd_probe,
+        ("hl7bridge probe", "hl7bridge probe --host lab-host --port 2576 --ack --json"),
+    ),
+    Command(
         "listen",
         "Listener",
         "run the MLLP listener",
@@ -2114,6 +2168,23 @@ def _configure_command(name: str, p: argparse.ArgumentParser) -> None:
             "--port", type=_port, default=2575, help="listener port to check (default: 2575)"
         )
         _add_fhir_base(p)
+        _add_json(p)
+    elif name == "probe":
+        p.add_argument("--host", default="127.0.0.1", help="listener host (default: 127.0.0.1)")
+        p.add_argument("--port", type=_port, default=2575, help="listener port (default: 2575)")
+        p.add_argument(
+            "--timeout",
+            type=_seconds,
+            default=5.0,
+            metavar="SECONDS",
+            help="wait this long to connect and, with --ack, for the ACK (default: 5)",
+        )
+        p.add_argument(
+            "--ack",
+            action="store_true",
+            help="also send one minimal ADT^A01 and require a valid ACK. The listener treats it"
+            " as a message (it may be stored or quarantined); without this flag nothing is sent",
+        )
         _add_json(p)
     elif name == "lint":
         _add_message_path(p)

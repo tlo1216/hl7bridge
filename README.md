@@ -183,6 +183,11 @@ For each message that is not accepted, `send` shows the ACK code in words,
 MSA-3, the quarantine reason and the command to run next. Stop the
 listener with Ctrl+C.
 
+To check from a script or a monitor that the listener is up, run
+`hl7bridge probe` (exit 0 ok, 1 answered but not with a valid ACK, 3 no
+connection); `probe --ack` also sends one minimal message and needs an ACK
+back. See [docs/cli.md](docs/cli.md).
+
 ## Read, convert and resend messages
 
 <!-- readme-test -->

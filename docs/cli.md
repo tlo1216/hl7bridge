@@ -15,6 +15,7 @@
 | Messages | `send [PATH]` | Send a file, a folder or stdin (`-`) over MLLP, one frame per message, and show the ACKs; `--repeat N`, `--rate PER_SECOND`, `--expect CODE` |
 | Messages | `replay` | Resend quarantined (default) or stored (`--from store`) messages, oldest first, byte for byte and each distinct one once; reads a version 2 or 3 store; `--only-reason`, `--since`, `--hospital`, `--limit`, `--dry-run` |
 | Messages | `synth --out DIR` | Generate a synthetic day with a defect manifest |
+| Listener | `probe` | Health check for an MLLP listener: connects (and with `--ack` sends one minimal message and requires a valid ACK); `--host`, `--port`, `--timeout`, `--json`. Exit 0 ok, 1 answered but not with a valid ACK, 3 no connection or no answer in time (see below) |
 | Listener | `listen` | Run the MLLP listener into the store (`--tls-cert`, `--tls-key`, `--tls-ca` for TLS); `--target fhir` writes each message to a FHIR server as one transaction and ACKs after the commit (see below) |
 | Reports | `reconcile` | Orders versus imaging studies |
 | Reports | `ack-report` | Delivery status of outbound reports |
@@ -32,6 +33,29 @@
 
 Every report command, and `lint`, `doctor` and the `profile` commands,
 take `--json`. JSON goes to stdout; status lines go to stderr.
+
+## Health probe
+
+`hl7bridge probe` checks that a listener is up, for a monitor or a deploy script.
+
+```
+hl7bridge probe --host lab-host --port 2575
+hl7bridge probe --ack --json
+```
+
+The last stdout line is the verdict: `probe: OK host:port (connected)`, `probe: OK
+host:port (ACK AA)`, `probe: UNHEALTHY ...` or `probe: CANNOT CONNECT ...`.
+Exit codes are the usual ones: 0 ok, 1 the listener answered but not with a
+valid ACK for the probe, 3 nothing answered within `--timeout` (default 5 s).
+
+By default `probe` only opens a TCP connection and closes it; nothing is
+sent. With `--ack` it sends one minimal ADT^A01 (sending application
+`HL7BRIDGE-PROBE`, control id `PROBE0001`) and any valid ACK for it, AA, AE
+or AR, counts as healthy, with the code shown. The listener handles that
+message like any other, so it may be stored or quarantined: use `--ack` when
+you want to know the whole receive path answers, and the plain form for a
+frequent check. `probe` speaks plain MLLP; against a TLS listener use
+`send --tls`.
 
 ## MLLP over TLS
 
