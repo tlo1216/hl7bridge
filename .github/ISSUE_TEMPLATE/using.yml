@@ -1,0 +1,30 @@
+name: I use hl7bridge
+description: Tell us you use it. One line is plenty.
+title: "[Using] "
+labels: [in-use]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for telling us. hl7bridge has no telemetry, so this is the only way we
+        learn who uses it. **This issue is public:** no patient data, and nothing about
+        your organization you would not post in the open.
+  - type: dropdown
+    id: use
+    attributes:
+      label: What do you use it for?
+      multiple: true
+      options:
+        - Teaching or a class
+        - Testing an interface or integration engine
+        - Hackathon or event
+        - Research
+        - Synthetic test data
+        - Something else
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything you want to add (optional)
+      description: What works, what is missing, or what you would like next.

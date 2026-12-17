@@ -597,6 +597,14 @@ Contributions are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md). Security
 reports: see [SECURITY.md](SECURITY.md). Changes: see
 [CHANGELOG.md](CHANGELOG.md).
 
+## Using hl7bridge? Tell us
+
+If you use hl7bridge for a class, a test bench, a hackathon or anything else,
+please say so with the [I use hl7bridge](https://github.com/tlo1216/hl7bridge/issues/new?template=using.yml)
+form. One line is plenty. hl7bridge has no telemetry and never reports usage, so
+this is the only way we learn who uses it and what to build next. The form opens a
+public issue: no patient data, please.
+
 ## Repository layout
 
 ```
