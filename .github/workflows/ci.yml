@@ -92,7 +92,7 @@ jobs:
     # uv.lock pins one python-hl7 (the oldest the project allows), so the
     # tests above never run on a newer one, and python-hl7 changed its logger
     # names and its text between 0.4 and 0.6. This job installs the newest
-    # release the declared range allows over the locked set and runs the same
+    # release pyproject.toml's range allows over the locked set and runs the same
     # tests. A python-hl7 release above the range is a pyproject change.
     name: tests (newest python-hl7, ${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -113,7 +113,12 @@ jobs:
       - name: Sync dependencies (locked)
         run: uv sync --locked
       - name: Upgrade python-hl7 to the newest release the range allows
-        run: uv pip install --upgrade "hl7>=0.4.5,<0.7"
+        shell: bash
+        run: |
+          # The range is read from pyproject.toml, the one place it is written.
+          spec=$(uv run --no-sync python -c "import tomllib; d = tomllib.load(open('pyproject.toml', 'rb'))['project']['dependencies']; print(next(x for x in d if x.startswith('hl7')))")
+          echo "Upgrading to the newest python-hl7 within: $spec"
+          uv pip install --upgrade "$spec"
       - name: Assert the installed python-hl7 is above the pyproject floor
         shell: bash
         run: |

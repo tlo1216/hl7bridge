@@ -987,7 +987,7 @@ def test_the_live_test_hook_prints_the_operation_outcome_issues():
     assert "not JSON" in operation_outcome_text(FhirPostError(500, "http://h/fhir", "<html>"))
 
 
-# -- Gemini A40 follow-ups ------------------------------------------------------------
+# -- A40 follow-ups ------------------------------------------------------------
 
 
 def test_a40_sends_the_resolved_patient_reference_when_both_patients_exist(registry):

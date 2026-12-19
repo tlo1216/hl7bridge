@@ -5,7 +5,50 @@ All notable changes are listed here. The format follows
 uses [Semantic Versioning](https://semver.org/). Until 1.0.0 the CLI and the
 profile format may still change between minor versions.
 
-## [Unreleased (0.6.1 candidate)]
+## [Unreleased]
+
+## [0.6.1] - YYYY-MM-DD
+
+### Security
+
+Affects hl7bridge 0.6.0 and earlier; fixed in 0.6.1. Upgrade, or put a
+network allowlist in front of the listener until you can.
+
+- A small unauthenticated MLLP frame could make `listen` (store mode and
+  `--target fhir` direct mode alike) allocate gigabytes or burn minutes of CPU.
+  Any peer that can connect to the listener port is enough: the fields that
+  trigger it (MSH-3, MSH-9, MSH-10, MSH-12) are read before the sending and
+  receiving facility is matched, so no known facility name is needed. python-hl7
+  reads a formatting escape's repeat count with `int()`, so `\.in+999999999\`
+  (about 4 GB), a one megabyte frame of `^` or `|^` (160 MB, 8 s), a message of
+  hundreds of thousands of OBX lines (minutes in the event loop) and a long
+  MSH line parsed for the error reply's control id all cost far more than they
+  send. The listener binds `127.0.0.1` by default and SECURITY.md says not to
+  expose it; if you did, treat 0.6.0 as exposed. `lint`, `explain` and
+  `to-fhir` read files you hold and are affected only by files you give them.
+- With python-hl7 0.5 or newer, a bad escape or stray segment is logged by
+  python-hl7 itself with the whole field text. A default install of hl7bridge
+  0.6.0 resolves python-hl7 0.6.1 (the range was `hl7>=0.4.5`), so library
+  users and anyone running the listener with their own logging
+  configuration (not the `hl7bridge` CLI handler, which withholds it) could
+  write patient text to their logs. 0.6.1 withholds those records and limits
+  the range to `hl7>=0.4.5,<0.7`.
+
+### Now refused
+
+A 0.6.1 listener answers AR `parse_error` (or a command reports the message as
+unparseable) for input 0.6.0 accepted:
+
+- a formatting escape with a signed, spaced or long count: `\.in+4\` (the spec's
+  own example), `\.sp 5\`, `\.sp100\`; only 0 to 2 ASCII digits are read
+  (signed counts may return in a later release);
+- an MSH-2 that is not four or five distinct ASCII punctuation characters other
+  than MSH-1;
+- more than 20,000 segments, 1,000 fields in a segment, 1,000 repetitions in a
+  field, 250,000 separators in a message, or a field or message whose escapes
+  decode to more than 1,000,000 or 4,000,000 characters;
+- a batch or file wrapper (BHS, BTS, FHS, FTS), which 0.6.0 answered AA, and two
+  messages in one frame (details under Fixed).
 
 ### Fixed
 
@@ -17,8 +60,9 @@ profile format may still change between minor versions.
   now rewrites every record below it (also a logger created later) and hands
   it to the root handlers, with `propagate` off on `hl7`. python-hl7 0.4's
   file-path loggers keep their filter. The dependency range is now
-  `hl7>=0.4.5,<0.7`, the releases tested, and CI runs the tests on the newest
-  python-hl7 as well as the locked one (and fails if none newer installs).
+  `hl7>=0.4.5,<0.7`; the tests run on python-hl7 0.4.5 and 0.6.1, and the CI
+  workflow has a job for the newest release in the range (it fails if none newer
+  than the floor installs).
   The handler is put back on every parse, so a `logging.config.dictConfig`
   that names `hl7` cannot leave it off; this is safe from many threads (direct
   mode parses on a pool) and has no opt-out, which SECURITY.md now says.
@@ -28,11 +72,12 @@ profile format may still change between minor versions.
   underscores, so `\.in+999999999\`, `\.sp 999999999\` and `\.sp99_999_999\`
   (and `\.spx\`, which raised an uncaught `ValueError`) are now refused as a
   `parse_error`: a formatting escape (`\.br`, `\.sp`, `\.in`, `\.ti`, `\.sk`,
-  `\.ce`, `\.fi`, `\.nf`) is accepted only with 0 to 2 ASCII digits, as
-  `has_malformed_escape` already required. Signed counts (the spec's own
+  `\.ce`, `\.fi`, `\.nf`) is accepted only with 0 to 2 ASCII digits (0.6.0
+  accepted any number of digits on the listener paths). Signed counts (the spec's own
   `\.in+4\`) are refused for now. A message is also refused (on every path that reads a
-  message, files and the `lint`, `explain` and `to-fhir` commands included,
-  not only the listeners) when it holds more than 20,000 segments, more than
+  message, files and the `lint` and `to-fhir` commands included, not only the
+  listeners; `explain` applies the segment, field, repetition and separator
+  limits and the MSH-2 rule, not the escape and decoded-length limits) when it holds more than 20,000 segments, more than
   1,000 fields in a segment, more than 250,000 separators of all four kinds
   (python-hl7 builds an object, about 160 bytes, for each one: one frame of
   `^` was 160 MB), a field with more than

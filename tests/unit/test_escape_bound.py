@@ -215,7 +215,7 @@ def test_a_long_plain_report_is_accepted() -> None:
     assert len(get_field(parse_hl7(_msg(text)), "OBX-5")) == 900_000
 
 
-# Round 2: MSH-2, repetition-level escapes, field counts, one-pass mappers.
+# MSH-2, repetition-level escapes, field counts, one-pass mappers.
 
 _F1 = (
     "MSH|^E\\&|RIS|HOSPA|HL7BRIDGE|HUB|20261007120000||ORU^R01|F1X|T|2.3\r"
@@ -330,7 +330,7 @@ def test_twenty_thousand_obx_map_in_one_pass() -> None:
     assert elapsed < 20.0, elapsed
 
 
-# Round 3: object counts before python-hl7 builds them.
+# Object counts before python-hl7 builds them.
 
 
 def _peak_and_time(call) -> tuple[int, float]:
