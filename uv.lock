@@ -175,7 +175,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "fhir-resources", specifier = ">=8.3.0" },
-    { name = "hl7", specifier = ">=0.4.5" },
+    { name = "hl7", specifier = ">=0.4.5,<0.7" },
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "pydicom", specifier = ">=3.0.2" },
     { name = "pyyaml", specifier = ">=6.0.2" },

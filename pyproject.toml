@@ -20,7 +20,7 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
-    "hl7>=0.4.5",
+    "hl7>=0.4.5,<0.7",
     "fhir-resources>=8.3.0",
     "pydicom>=3.0.2",
     "httpx>=0.28.1",

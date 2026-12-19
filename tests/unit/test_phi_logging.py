@@ -30,6 +30,7 @@ identifiers; they are not checked here.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import re
@@ -1445,15 +1446,117 @@ def test_python_hl7_records_are_withheld_by_the_cli_handler(capsys):
     assert HL7_CANARY not in err
 
 
-def test_redactor_is_installed_on_the_loggers_python_hl7_really_uses():
-    """python-hl7 0.4 names its loggers by file path, 0.5+ by module name.
-    The filter must sit on the logger that actually emits, or a plain handler
-    sees the quoted field text."""
-    import hl7.util
+class _PlainCapture(logging.Handler):
+    """A handler with no filter and no formatter of ours: what a library
+    user's own handler sees. It formats each record the way a stream or file
+    handler would, so arguments and tracebacks count."""
 
-    from hl7bridge.logsafety import LogRedactor, install_third_party_redaction
+    def __init__(self) -> None:
+        super().__init__(logging.DEBUG)
+        self.lines: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.lines.append(self.format(record))
+
+    @property
+    def text(self) -> str:
+        return "\n".join(self.lines)
+
+
+@pytest.fixture
+def plain_root_handler() -> Iterator[_PlainCapture]:
+    from hl7bridge.logsafety import install_third_party_redaction
 
     install_third_party_redaction()
-    emitting = [lg for lg in (hl7.util.logger,) if isinstance(lg, logging.Logger)]
-    assert emitting, "hl7.util has no module logger"
-    assert any(isinstance(f, LogRedactor) for f in emitting[0].filters)
+    root = logging.getLogger()
+    handler = _PlainCapture()
+    root.addHandler(handler)
+    saved = root.level
+    root.setLevel(logging.DEBUG)
+    yield handler
+    root.removeHandler(handler)
+    root.setLevel(saved)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "hl7",
+        "hl7.util",
+        "hl7.containers",
+        "hl7.mllp.streams",
+        "hl7.mllp.server",
+        "hl7.util.child",
+        "hl7.a_module_added_in_a_later_release",
+    ],
+)
+def test_every_hl7_logger_is_withheld_from_a_plain_handler(name, plain_root_handler):
+    """The canary: any logger below ``hl7`` (also one first created after the
+    filters were installed, as ``hl7.mllp.*`` are on import of those modules)
+    must reach a plain handler on the root logger with no field text."""
+    try:
+        raise ValueError(f"bad {HL7_CANARY}")
+    except ValueError:
+        logging.getLogger(name).warning("Error unescaping value [%s]", HL7_CANARY, exc_info=True)
+    logging.getLogger(name).error("field %s", f"{HL7_CANARY}\\XZZ\\")
+    assert plain_root_handler.lines, "nothing reached the handler; test is vacuous"
+    assert HL7_CANARY not in plain_root_handler.text
+    assert "Traceback" not in plain_root_handler.text
+    assert "python-hl7 diagnostic withheld" in plain_root_handler.text
+
+
+def test_real_python_hl7_diagnostics_are_withheld_from_a_plain_handler(plain_root_handler):
+    """Whatever python-hl7 version is installed, and whatever its loggers are
+    named, a bad escape read from a real message reaches a plain handler with
+    no field text."""
+    message = parse_hl7(BAD_ESCAPE_ORU)
+    for segment, field in (("OBX", 5), ("NTE", 3)):
+        with contextlib.suppress(Exception):  # only the log output is under test here
+            get_field(message, f"{segment}-{field}")
+    assert plain_root_handler.lines, "python-hl7 logged nothing; test is vacuous"
+    assert HL7_CANARY not in plain_root_handler.text
+
+
+def test_a_handler_added_to_the_hl7_logger_sees_the_withheld_line(plain_root_handler):
+    from hl7bridge.logsafety import install_third_party_redaction
+
+    mine = _PlainCapture()
+    logger = logging.getLogger("hl7")
+    logger.addHandler(mine)
+    try:
+        install_third_party_redaction()
+        logging.getLogger("hl7.util").warning("value [%s]", HL7_CANARY)
+    finally:
+        logger.removeHandler(mine)
+    assert mine.lines and HL7_CANARY not in mine.text
+
+
+def test_hl7_records_reach_the_last_resort_handler_withheld(monkeypatch):
+    import io
+
+    from hl7bridge.logsafety import install_third_party_redaction
+
+    install_third_party_redaction()
+    root = logging.getLogger()
+    saved = list(root.handlers)
+    sink = io.StringIO()
+    monkeypatch.setattr(logging, "lastResort", logging.StreamHandler(sink))
+    logging.lastResort.setLevel(logging.WARNING)
+    root.handlers[:] = []
+    try:
+        logging.getLogger("hl7.mllp.server").warning("value [%s]", HL7_CANARY)
+    finally:
+        root.handlers[:] = saved
+    assert "python-hl7 diagnostic withheld" in sink.getvalue()
+    assert HL7_CANARY not in sink.getvalue()
+
+
+def test_the_handler_is_installed_once_and_stops_propagation():
+    from hl7bridge.logsafety import Hl7Sanitizer, install_third_party_redaction
+
+    install_third_party_redaction()
+    install_third_party_redaction()
+    logger = logging.getLogger("hl7")
+    assert [type(h) for h in logger.handlers].count(Hl7Sanitizer) == 1
+    assert isinstance(logger.handlers[0], Hl7Sanitizer)
+    assert logger.propagate is False

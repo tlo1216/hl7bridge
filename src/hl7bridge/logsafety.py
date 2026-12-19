@@ -22,10 +22,17 @@ FHIR conditional updates carry the MRN or accession in the query
 Where the filter is installed:
 
 - ``install_third_party_redaction`` puts it on ``httpx``, ``httpcore`` and
-  every logger below them that exists or that httpcore is known to use,
-  and on python-hl7's loggers (named after their module files). A logger
-  filter only runs for records created on that exact logger, so the child
-  loggers need their own copy. The FHIR client and the HL7 parser call
+  every logger below them that exists or that httpcore is known to use. A
+  logger filter only runs for records created on that exact logger, so the
+  child loggers need their own copy. For python-hl7 it installs one
+  sanitizing handler on the ``hl7`` logger and turns ``propagate`` off
+  there: a record from any ``hl7.*`` logger (``hl7.util``,
+  ``hl7.containers``, ``hl7.mllp.server``, one created later or renamed in
+  a later release) reaches that handler first, is rewritten to a fixed line,
+  and is only then handed on to the root logger's handlers. python-hl7 0.4
+  names its loggers after their module file, which is not below ``hl7``;
+  those get the filter directly, as does any other logger a record from
+  python-hl7's files comes through. The FHIR client and the HL7 parser call
   this, so a library user with their own handlers is covered.
 - ``configure_logging`` (the CLI setup) also puts it on the one stderr
   handler it installs. A handler filter runs for every record the handler
@@ -160,13 +167,12 @@ HL7_WITHHELD = "python-hl7 diagnostic withheld (it quotes message text)"
 
 
 def hl7_logger_names() -> list[str]:
-    """python-hl7's logger names.
-
-    python-hl7 0.4.x names its loggers after the module file path
-    (``getLogger(__file__)``); 0.5 and later use the module name
-    (``hl7.util``). Both spellings are returned, plus any ``hl7.*`` logger
-    that already exists, so the filter lands on the real logger whichever
-    version is installed."""
+    """python-hl7 logger names that need the filter directly: the file path
+    python-hl7 0.4.x names its loggers after (``getLogger(__file__)``, not
+    below ``hl7`` in the logger tree), and ``hl7`` itself. Loggers named
+    after the module (``hl7.util``, 0.5 and later) are served by the handler
+    on ``hl7`` (``install_hl7_handler``). Names of ``hl7.*`` loggers that
+    already exist are returned too. Called when installing, not per record."""
     try:
         import hl7.containers
         import hl7.util
@@ -180,7 +186,7 @@ def hl7_logger_names() -> list[str]:
 
 
 def _is_hl7_record(record: logging.LogRecord) -> bool:
-    if record.name in hl7_logger_names():
+    if record.name == "hl7" or record.name.startswith("hl7."):
         return True
     path = os.path.normcase(os.path.abspath(record.pathname)) if record.pathname else ""
     return bool(_HL7_DIR) and path.startswith(_HL7_DIR + os.sep)
@@ -292,13 +298,45 @@ def http_logger_names() -> list[str]:
     return sorted(names)
 
 
+class Hl7Sanitizer(logging.Handler):
+    """The handler on the ``hl7`` logger. It rewrites the record (the fixed
+    line, no arguments, no traceback; ``LogRedactor``) and passes it to the
+    root logger's handlers, or to Python's last-resort handler when there are
+    none, so a record from python-hl7 reaches no handler with its text."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            LogRedactor().filter(record)
+            handlers = logging.getLogger().handlers
+            if handlers:
+                for handler in list(handlers):
+                    if record.levelno >= handler.level:
+                        handler.handle(record)
+            elif logging.lastResort is not None and record.levelno >= logging.lastResort.level:
+                logging.lastResort.handle(record)
+        except Exception:  # noqa: BLE001  # logging must not raise; handleError reports to stderr without the record text
+            self.handleError(record)
+
+
+def install_hl7_handler() -> None:
+    """Idempotent: the sanitizing handler first on the ``hl7`` logger, which
+    no longer passes records up to the root logger itself."""
+    logger = logging.getLogger("hl7")
+    if not any(isinstance(h, Hl7Sanitizer) for h in logger.handlers):
+        logger.addHandler(Hl7Sanitizer())
+    # Ours runs first, so a handler a user added to ``hl7`` sees the rewritten record.
+    logger.handlers.sort(key=lambda h: not isinstance(h, Hl7Sanitizer))
+    logger.propagate = False
+
+
 def install_third_party_redaction() -> None:
     """Idempotent: add the filter to every HTTP client logger and to
-    python-hl7's loggers."""
+    python-hl7's file-path loggers, and the sanitizing handler on ``hl7``."""
     for name in [*http_logger_names(), *hl7_logger_names()]:
         logger = logging.getLogger(name)
         if not _has_redactor(logger):
             logger.addFilter(LogRedactor())
+    install_hl7_handler()
 
 
 def configure_logging(level: int = logging.INFO, stream: TextIO | None = None) -> None:

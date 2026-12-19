@@ -5,6 +5,21 @@ All notable changes are listed here. The format follows
 uses [Semantic Versioning](https://semver.org/). Until 1.0.0 the CLI and the
 profile format may still change between minor versions.
 
+## [Unreleased]
+
+### Fixed
+
+- python-hl7 0.5 and later log a bad escape or a stray segment with the whole
+  field text on loggers named after their module (`hl7.util`,
+  `hl7.containers`, `hl7.mllp.*`), which the PHI log filter did not cover:
+  a plain handler (a library user's own) saw patient text, and the CLI saw it
+  only through its handler filter. One sanitizing handler on the `hl7` logger
+  now rewrites every record below it (also a logger created later) and hands
+  it to the root handlers, with `propagate` off on `hl7`. python-hl7 0.4's
+  file-path loggers keep their filter. The dependency range is now
+  `hl7>=0.4.5,<0.7`, the releases tested, and CI runs the tests on the newest
+  python-hl7 as well as the locked one.
+
 ## [0.6.0] - 2026-11-21
 
 ### Fixed

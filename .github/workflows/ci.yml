@@ -88,6 +88,39 @@ jobs:
         # the license check runs where each set is installed.
         run: uv run python tools/check_licenses.py
 
+  tests-newest-hl7:
+    # uv.lock pins one python-hl7 (the oldest the project allows), so the
+    # tests above never run on a newer one, and python-hl7 changed its logger
+    # names and its text between 0.4 and 0.6. This job installs the newest
+    # release the declared range allows over the locked set and runs the same
+    # tests. A python-hl7 release above the range is a pyproject change.
+    name: tests (newest python-hl7, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+          python-version: "3.12"
+      - name: Sync dependencies (locked)
+        run: uv sync --locked
+      - name: Upgrade python-hl7 to the newest release the range allows
+        run: uv pip install --upgrade "hl7>=0.4.5,<0.7"
+      - name: Show the python-hl7 version under test
+        run: uv run --no-sync python -c "import hl7; print('python-hl7', hl7.__version__)"
+      - name: Unit and system tests (no FHIR server)
+        env:
+          HL7BRIDGE_TLS_REQUIRED: "1"
+        run: uv run --no-sync pytest -m "not fhir" -q
+
   pip-path:
     name: pip install from wheel (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
