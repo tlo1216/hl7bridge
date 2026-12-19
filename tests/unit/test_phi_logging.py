@@ -1443,3 +1443,17 @@ def test_python_hl7_records_are_withheld_by_the_cli_handler(capsys):
     err = capsys.readouterr().err
     assert "python-hl7 diagnostic withheld" in err
     assert HL7_CANARY not in err
+
+
+def test_redactor_is_installed_on_the_loggers_python_hl7_really_uses():
+    """python-hl7 0.4 names its loggers by file path, 0.5+ by module name.
+    The filter must sit on the logger that actually emits, or a plain handler
+    sees the quoted field text."""
+    import hl7.util
+
+    from hl7bridge.logsafety import LogRedactor, install_third_party_redaction
+
+    install_third_party_redaction()
+    emitting = [lg for lg in (hl7.util.logger,) if isinstance(lg, logging.Logger)]
+    assert emitting, "hl7.util has no module logger"
+    assert any(isinstance(f, LogRedactor) for f in emitting[0].filters)

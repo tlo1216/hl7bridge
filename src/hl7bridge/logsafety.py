@@ -160,13 +160,23 @@ HL7_WITHHELD = "python-hl7 diagnostic withheld (it quotes message text)"
 
 
 def hl7_logger_names() -> list[str]:
-    """python-hl7 names its loggers after its module files."""
+    """python-hl7's logger names.
+
+    python-hl7 0.4.x names its loggers after the module file path
+    (``getLogger(__file__)``); 0.5 and later use the module name
+    (``hl7.util``). Both spellings are returned, plus any ``hl7.*`` logger
+    that already exists, so the filter lands on the real logger whichever
+    version is installed."""
     try:
         import hl7.containers
         import hl7.util
     except ImportError:  # pragma: no cover
         return []
-    return [hl7.util.__file__, hl7.containers.__file__]
+    names = {hl7.util.__file__, hl7.containers.__file__, "hl7", "hl7.util", "hl7.containers"}
+    for name in list(logging.Logger.manager.loggerDict):
+        if name == "hl7" or name.startswith("hl7."):
+            names.add(name)
+    return sorted(names)
 
 
 def _is_hl7_record(record: logging.LogRecord) -> bool:
