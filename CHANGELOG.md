@@ -18,7 +18,9 @@ profile format may still change between minor versions.
   it to the root handlers, with `propagate` off on `hl7`. python-hl7 0.4's
   file-path loggers keep their filter. The dependency range is now
   `hl7>=0.4.5,<0.7`, the releases tested, and CI runs the tests on the newest
-  python-hl7 as well as the locked one.
+  python-hl7 as well as the locked one (and fails if none newer installs).
+  The handler is put back on every parse, so a `logging.config.dictConfig`
+  that names `hl7` cannot leave it off.
 
 ## [0.6.0] - 2026-11-21
 

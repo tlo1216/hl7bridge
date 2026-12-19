@@ -1560,3 +1560,31 @@ def test_the_handler_is_installed_once_and_stops_propagation():
     assert [type(h) for h in logger.handlers].count(Hl7Sanitizer) == 1
     assert isinstance(logger.handlers[0], Hl7Sanitizer)
     assert logger.propagate is False
+
+
+def test_dictconfig_naming_hl7_does_not_open_a_leak(capsys):
+    """A logging.config.dictConfig that names "hl7" (even only for its level)
+    removes the handler that withholds python-hl7's records. The next parse
+    puts it back, so no raw text reaches stderr, also from a logger created
+    after the configuration."""
+    import logging.config
+
+    from hl7bridge.ingest.parser import get_field, parse_hl7
+
+    logging.config.dictConfig(
+        {
+            "version": 1,
+            "disable_existing_loggers": False,
+            "handlers": {"err": {"class": "logging.StreamHandler", "stream": "ext://sys.stderr"}},
+            "loggers": {"hl7": {"level": "DEBUG"}},
+            "root": {"handlers": ["err"], "level": "DEBUG"},
+        }
+    )
+    message = parse_hl7(BAD_ESCAPE_ORU)
+    with contextlib.suppress(Exception):  # only the log output is under test here
+        get_field(message, "OBX-5")
+        get_field(message, "NTE-3")
+    logging.getLogger("hl7.created_after_the_configuration").error("value [%s]", HL7_CANARY)
+    err = capsys.readouterr().err
+    assert "python-hl7 diagnostic withheld" in err, "nothing logged; test is vacuous"
+    assert HL7_CANARY not in err

@@ -112,10 +112,23 @@ jobs:
           python-version: "3.12"
       - name: Sync dependencies (locked)
         run: uv sync --locked
+      - name: Record the locked python-hl7 version
+        run: uv run --no-sync python -c "import hl7; print(hl7.__version__)" > locked-hl7.txt
       - name: Upgrade python-hl7 to the newest release the range allows
         run: uv pip install --upgrade "hl7>=0.4.5,<0.7"
-      - name: Show the python-hl7 version under test
-        run: uv run --no-sync python -c "import hl7; print('python-hl7', hl7.__version__)"
+      - name: Assert the installed python-hl7 is newer than the locked one
+        shell: bash
+        run: |
+          uv run --no-sync python - <<'PY'
+          import hl7
+
+          def parts(v):
+              return tuple(int(p) for p in v.split(".")[:3])
+
+          locked = open("locked-hl7.txt").read().strip()
+          print("locked python-hl7", locked, "under test", hl7.__version__)
+          assert parts(hl7.__version__) > parts(locked), "no newer python-hl7 was installed"
+          PY
       - name: Unit and system tests (no FHIR server)
         env:
           HL7BRIDGE_TLS_REQUIRED: "1"

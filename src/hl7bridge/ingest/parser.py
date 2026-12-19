@@ -16,7 +16,7 @@ import unicodedata
 import hl7
 
 from ..errors import HL7ParseError
-from ..logsafety import install_third_party_redaction
+from ..logsafety import install_hl7_handler, install_third_party_redaction
 
 # python-hl7 logs a bad escape or a stray segment with the message text;
 # its records are withheld wherever this parser is used.
@@ -34,6 +34,9 @@ def parse_hl7(raw: str) -> hl7.Message:
     normalized = normalize_segments(raw)
     if not normalized.strip():
         raise HL7ParseError("empty message")
+    # A logging.config.dictConfig that names "hl7" removes the handler that
+    # withholds python-hl7's records; put it back before python-hl7 can log.
+    install_hl7_handler()
     try:
         return hl7.parse(normalized)
     except (hl7.ParseException, ValueError, IndexError) as exc:
