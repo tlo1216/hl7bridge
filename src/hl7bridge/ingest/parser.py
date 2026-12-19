@@ -208,7 +208,31 @@ MAX_DECODED_CHARS = 4_000_000
 # a few hundred fields (1,000 is unheard of); the message limit allows 20
 # fields for each of the most segments a message may hold.
 MAX_FIELDS_PER_SEGMENT = 1_000
-MAX_FIELDS = 400_000
+# python-hl7 builds an object for each field, repetition, component and
+# subcomponent separator (about 160 bytes and 8 microseconds each: a million
+# of them is 160 MB and 8 s, from one frame of ``^`` or ``|^``). One cap counts
+# all four before python-hl7 reads the text. The largest message in the tests
+# holds 213 (the largest fixture, an ORU); this is more than 1,000 times that
+# and still holds the 20,000-line report the tests map (220,000), at about
+# 40 MB and 2 s to build.
+MAX_SEPARATORS = 250_000
+
+
+def check_separator_count(text: str) -> None:
+    """Raise HL7RefusedError when ``text`` holds more than ``MAX_SEPARATORS``
+    separators of the four kinds (those MSH-1 and MSH-2 name, and python-hl7's
+    defaults, so a damaged MSH-2 does not lower the count). Counts text only:
+    it runs before python-hl7 parses, and on every reader of a message."""
+    start = text.find("MSH")
+    chars = set("|^~&")
+    if start >= 0:
+        # MSH-1, then MSH-2's component, repetition and subcomponent characters
+        # (the escape character, the third, builds nothing).
+        header = text[start : start + 8]
+        chars.update(header[i] for i in (3, 4, 5, 7) if i < len(header))
+        chars.discard("\r")
+    if sum(text.count(c) for c in chars) > MAX_SEPARATORS:
+        raise HL7RefusedError("too many separators in the message")
 
 
 def check_encoding_characters(segments: list[str]) -> None:
@@ -241,7 +265,7 @@ def check_encoding_characters(segments: list[str]) -> None:
 
 def _check_repetitions(prepared: list[str]) -> None:
     """Raise HL7RefusedError when a segment holds too many fields (more than
-    ``MAX_FIELDS_PER_SEGMENT``, or ``MAX_FIELDS`` in the message) or a field
+    ``MAX_FIELDS_PER_SEGMENT``) or a field
     more than ``MAX_REPETITIONS`` repetitions. Runs after
     ``check_encoding_characters``: the repetition separator is MSH-2's second
     character."""
@@ -250,12 +274,9 @@ def _check_repetitions(prepared: list[str]) -> None:
         return
     msh = next(s for s in prepared if s.startswith("MSH"))
     rep = msh[5] if len(msh) > 5 else ""
-    fields = 0
     for segment in prepared:
-        count = segment.count(separator)
-        fields += count
-        if count > MAX_FIELDS_PER_SEGMENT or fields > MAX_FIELDS:
-            raise HL7RefusedError("too many fields in a segment or in the message")
+        if segment.count(separator) > MAX_FIELDS_PER_SEGMENT:
+            raise HL7RefusedError("too many fields in a segment")
         if not rep or segment.count(rep) < MAX_REPETITIONS:
             continue
         if any(f.count(rep) >= MAX_REPETITIONS for f in segment.split(separator)):
@@ -275,6 +296,7 @@ def check_one_message(normalized: str) -> None:
     other character inside ``MSH``) or has another field separator. A file of
     several messages is split first (``starts_message``) and each message is
     checked on its own, with its own field separator."""
+    check_separator_count(normalized)
     segments = normalized.split("\r")
     if segments and segments[-1] == "":
         segments.pop()
@@ -305,6 +327,7 @@ def _parse_checked(normalized: str, *, bound_escapes: bool = True) -> hl7.Messag
     escape bounds (``check_escape_bounds``) are skipped only by callers that
     read nothing but through ``bounded_field`` or ``raw_field``, which decode
     no formatting escape."""
+    check_separator_count(normalized)
     if bound_escapes:
         check_encoding_characters(_prepared(normalized.split("\r")))
     try:
@@ -568,6 +591,10 @@ def normalize_control_id(value: str) -> str:
     return "".join(c for c in value if unicodedata.category(c) != "Cc").strip()
 
 
+# A control id is a short token; a longer MSH-10 names none.
+MAX_CONTROL_ID_CHARS = 200
+
+
 def control_id_of(raw: bytes) -> str:
     """MSH-10 of a frame, normalized (``normalize_control_id``), or '' when
     there is no readable one. The frame is read as the listener reads it: line
@@ -589,6 +616,13 @@ def control_id_of(raw: bytes) -> str:
         later = [n for n in header_starts(first, first[3]) if n > 0]
         if later:
             first = first[: later[0]]
+    # Only MSH-10 is read: keep the first ten fields (a line of a million field
+    # separators is never parsed) and name no id for a longer one.
+    if len(first) > 3:
+        parts = first.split(first[3], 10)
+        if len(parts) > 9 and len(parts[9]) > MAX_CONTROL_ID_CHARS:
+            return ""
+        first = first[3].join(parts[:10])
     try:
         first.encode("utf-8")  # a lone surrogate is a byte that was not UTF-8
         # Not parse_hl7: a second message joined onto this line must not hide

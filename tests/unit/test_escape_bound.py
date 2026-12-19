@@ -229,11 +229,12 @@ def test_the_round_two_payload_is_refused_before_anything_decodes_it() -> None:
     from hl7bridge.errors import MappingError
     from hl7bridge.v2fhir import message_to_bundle
 
+    registry = _registry()
     tracemalloc.start()
     with pytest.raises(HL7ParseError):
         parse_hl7(_F1)
     with pytest.raises(MappingError):
-        message_to_bundle(_F1, _registry())
+        message_to_bundle(_F1, registry)
     _, peak = tracemalloc.get_traced_memory()
     tracemalloc.stop()
     assert peak < 5_000_000
@@ -297,11 +298,8 @@ def test_every_directive_path_stays_under_the_cap(seq: str) -> None:
 def test_field_count_caps() -> None:
     limit = parser.MAX_FIELDS_PER_SEGMENT
     parse_hl7(f"{_MSH}\rZZZ{'|' * limit}\r")
-    with pytest.raises(HL7RefusedError, match="fields"):
+    with pytest.raises(HL7RefusedError, match=r"separators|fields"):
         parse_hl7(f"{_MSH}\rZZZ{'|' * (limit + 1)}\r")
-    many = "".join("ZZZ" + "|" * 900 + "\r" for _ in range(parser.MAX_FIELDS // 900 + 1))
-    with pytest.raises(HL7RefusedError, match="fields"):
-        parse_hl7(f"{_MSH}\r{many}")
     start = time.perf_counter()
     with pytest.raises(HL7RefusedError):
         parse_hl7(f"{_MSH}\rZZZ{'|' * 900_000}\r")
@@ -330,3 +328,87 @@ def test_twenty_thousand_obx_map_in_one_pass() -> None:
     elapsed = time.perf_counter() - start
     assert mapped is not None
     assert elapsed < 20.0, elapsed
+
+
+# Round 3: object counts before python-hl7 builds them.
+
+
+def _peak_and_time(call) -> tuple[int, float]:
+    tracemalloc.start()
+    start = time.perf_counter()
+    with contextlib.suppress(HL7ParseError):
+        call()
+    elapsed = time.perf_counter() - start
+    _, peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    return peak, elapsed
+
+
+@pytest.mark.parametrize("unit", ["^", "|^", "~", "&", "^~&|"])
+def test_a_megabyte_of_separators_is_refused_before_python_hl7_builds_it(unit: str) -> None:
+    raw = f"{_MSH}\rZZZ|" + unit * (1_000_000 // len(unit)) + "\r"
+    peak, elapsed = _peak_and_time(lambda: parse_hl7(raw))
+    assert peak < 20_000_000, peak  # building them takes 160 MB
+    assert elapsed < 3.0, elapsed
+    with pytest.raises(HL7RefusedError, match=r"separators|repeats|fields"):
+        parse_hl7(raw)
+    with pytest.raises(HL7RefusedError):
+        parse_reply(raw)
+
+
+def test_the_separator_cap_still_holds_the_largest_real_messages() -> None:
+    from pathlib import Path
+
+    fixtures = Path(__file__).resolve().parents[1] / "fixtures"
+    largest = 0
+    for path in fixtures.rglob("*.hl7"):
+        text = path.read_text(encoding="utf-8")
+        largest = max(largest, sum(text.count(c) for c in "|^~&"))
+        parse_hl7(text)
+    assert 0 < largest * 1000 < parser.MAX_SEPARATORS * 2
+
+
+def test_control_id_of_never_parses_a_giant_msh_line(monkeypatch: pytest.MonkeyPatch) -> None:
+    import hl7
+
+    sizes: list[int] = []
+    real = hl7.parse
+
+    def counting(text, *args, **kwargs):  # type: ignore[no-untyped-def]
+        sizes.append(len(text))
+        return real(text, *args, **kwargs)
+
+    monkeypatch.setattr(hl7, "parse", counting)
+    giant = b"MSH|^~\\&" + b"|" * 999_000
+    peak, _ = _peak_and_time(lambda: control_id_of(giant))
+    assert control_id_of(giant) == ""
+    assert max(sizes, default=0) < 1_000, sizes  # nothing near the 999,000 bytes
+    assert peak < 5_000_000
+    # A normal id is still read, and a long one names none.
+    ok = b"MSH|^~\\&|A|B|C|D|20260101||ORU^R01|CTL9|P|2.5" + b"|" * 50_000
+    assert control_id_of(ok) == "CTL9"
+    assert control_id_of(b"MSH|^~\\&|A|B|C|D|20260101||ORU^R01|" + b"X" * 201 + b"|P") == ""
+
+
+def test_the_ack_builder_never_parses_a_giant_msh_line(monkeypatch: pytest.MonkeyPatch) -> None:
+    import hl7
+
+    from hl7bridge.config import HospitalRegistry
+    from hl7bridge.ingest import IngestPipeline
+    from hl7bridge.profiles import BUNDLED_PROFILES
+    from hl7bridge.store import connect
+
+    sizes: list[int] = []
+    real = hl7.parse
+
+    def counting(text, *args, **kwargs):  # type: ignore[no-untyped-def]
+        sizes.append(len(text))
+        return real(text, *args, **kwargs)
+
+    monkeypatch.setattr(hl7, "parse", counting)
+    conn = connect(":memory:")
+    pipeline = IngestPipeline(HospitalRegistry.load_dir(BUNDLED_PROFILES), conn)
+    peak, _ = _peak_and_time(lambda: pipeline.handle_bytes(b"MSH|^~\\&" + b"|" * 999_000))
+    conn.close()
+    assert max(sizes, default=0) < 1_000_000 and not [n for n in sizes if n > 100_000], sizes
+    assert peak < 20_000_000

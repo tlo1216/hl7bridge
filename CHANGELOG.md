@@ -20,11 +20,15 @@ profile format may still change between minor versions.
   `\.in+4\`) are refused for now. A message is also refused (on every path that reads a
   message, files and the `lint`, `explain` and `to-fhir` commands included,
   not only the listeners) when it holds more than 20,000 segments, more than
-  1,000 fields in a segment or 400,000 in the message, a field with more than
+  1,000 fields in a segment, more than 250,000 separators of all four kinds
+  (python-hl7 builds an object, about 160 bytes, for each one: one frame of
+  `^` was 160 MB), a field with more than
   1,000 repetitions, a field holding an escape that decodes to more than
   1,000,000 characters, or a message whose decoded text is over 4,000,000
   (a few formatting escapes could decode to tens of megabytes, echoed in the
-  ACK and stored). The escape bounds are checked on each component, on each
+  ACK and stored). The error reply no longer parses a whole oversized MSH
+  line to find the control id (only its first ten fields; an id over 200
+  characters names none). The escape bounds are checked on each component, on each
   repetition and on the whole field, since the mappers read a whole
   repetition. MSH-2 must be four or five distinct ASCII punctuation
   characters other than MSH-1 (a message with a letter, a repeat or a short

@@ -102,7 +102,7 @@ def test_the_scan_is_linear_for_header_shaped_values_on_one_line():
     _assert_linear(build)
     # One message, a long NTE: but a segment of 250,000 fields is over the field
     # cap, so the message is refused (the control id is still read from MSH).
-    with pytest.raises(HL7RefusedError, match="fields"):
+    with pytest.raises(HL7RefusedError, match=r"separators|fields"):
         parse_hl7(text)
     assert control_id_of(text.encode()) == "MSG00001"
 
