@@ -14,6 +14,7 @@ import functools
 import re
 import string
 import unicodedata
+from typing import Any
 
 import hl7
 
@@ -186,6 +187,41 @@ def check_segment_ids(segments: list[str]) -> None:
             )
 
 
+# Bounds on what one message may make the readers do. python-hl7 reads a field
+# by scanning the segments (and a repetition by splitting the field), so the
+# work grows with the square of these counts; the frame limit alone
+# (``ingest.mllp.MAX_FRAME_BYTES``, one million bytes) allows hundreds of
+# thousands of segments. The values are far above any report (a long report is
+# some thousands of OBX lines; PID-3 repeats a handful of times) and refuse the
+# rest before python-hl7 reads a field.
+MAX_SEGMENTS = 20_000
+MAX_REPETITIONS = 1_000
+# A field decodes (``\.in99\`` is seven bytes and 396 characters) to more than
+# was sent. No field may decode to more than a whole frame (1,000,000
+# characters) and no message to more than four of them, so a frame of
+# formatting escapes cannot make a reader hold tens of megabytes (and the ACK
+# and the store echo them).
+MAX_FIELD_CHARS = 1_000_000
+MAX_DECODED_CHARS = 4_000_000
+
+
+def _check_repetitions(prepared: list[str]) -> None:
+    """Raise HL7RefusedError when a field holds more than ``MAX_REPETITIONS``
+    repetitions (the repetition separator is MSH-2's second character)."""
+    separator = _first_separator(prepared)
+    if not separator:
+        return
+    msh = next(s for s in prepared if s.startswith("MSH"))
+    if len(msh) < 6 or msh[5] == separator:
+        return
+    rep = msh[5]
+    for segment in prepared:
+        if segment.count(rep) < MAX_REPETITIONS:
+            continue
+        if any(f.count(rep) >= MAX_REPETITIONS for f in segment.split(separator)):
+            raise HL7RefusedError(f"a field repeats more than {MAX_REPETITIONS} times")
+
+
 def check_one_message(normalized: str) -> None:
     """Raise HL7RefusedError unless ``normalized`` (``normalize_segments``)
     can hold exactly one message: ``check_segment_ids`` passes and there is no
@@ -202,8 +238,11 @@ def check_one_message(normalized: str) -> None:
     segments = normalized.split("\r")
     if segments and segments[-1] == "":
         segments.pop()
+    if len(segments) > MAX_SEGMENTS:
+        raise HL7RefusedError(f"more than {MAX_SEGMENTS} segments")
     check_segment_ids(segments)
     prepared = _prepared(segments)
+    _check_repetitions(prepared)
     first = -1
     offset = 0
     count = 0
@@ -219,18 +258,20 @@ def check_one_message(normalized: str) -> None:
         raise HL7RefusedError("more than one MSH segment (more than one message)")
 
 
-def _parse_checked(normalized: str) -> hl7.Message:
+def _parse_checked(normalized: str, *, bound_escapes: bool = True) -> hl7.Message:
     """python-hl7's parse with its failures as HL7ParseError. No second-message
-    check: the callers that skip it read only the first message's MSH."""
+    check: the callers that skip it read only the first message's MSH. The
+    escape bounds (``check_escape_bounds``) are skipped only by callers that
+    read nothing but through ``bounded_field`` or ``raw_field``, which decode
+    no formatting escape."""
     try:
         message = hl7.parse(normalized)
     except (hl7.ParseException, ValueError, IndexError) as exc:
         raise HL7ParseError(f"not parseable as HL7 v2: {exc}") from exc
     except AssertionError as exc:  # python-hl7 asserts on repeated encoding characters
         raise HL7ParseError("not parseable as HL7 v2: bad MSH encoding characters") from exc
-    esc = message.esc
-    if esc and esc in normalized and re.search(re.escape(esc) + _COUNT_ESCAPE, normalized):
-        raise HL7ParseError("not accepted: escape sequence repeat count out of range")
+    if bound_escapes:
+        check_escape_bounds(normalized, message)
     return message
 
 
@@ -238,11 +279,13 @@ def parse_reply(raw: str) -> hl7.Message:
     """Parse a reply (an ACK) as sent. Not the checks for what hl7bridge takes
     in (``check_one_message``): a third party's ACK may quote a header-like
     text in a later segment, and the caller reads its MSA, not a message to
-    store."""
+    store. Nor the escape bounds: the reply is read with ``raw_field`` and
+    ``bounded_field``, which decode no formatting escape, so a third party's
+    ACK with a long repeat count in a field is read like any other."""
     normalized = normalize_segments(raw)
     if not normalized.strip():
         raise HL7ParseError("empty message")
-    return _parse_checked(normalized)
+    return _parse_checked(normalized, bound_escapes=False)
 
 
 def parse_hl7(raw: str) -> hl7.Message:
@@ -314,10 +357,75 @@ def get_repetition_count(message: hl7.Message, ref: str, *, segment_num: int = 1
 # chapter 2.7): separators, highlighting, formatting with an optional
 # count, and hex data in whole bytes. \Z..\ (local), \C..\ and \M..\
 # (character sets) are not decoded, so they count as malformed here.
-_ESCAPE_OK = re.compile(r"[FRSTEHN]|\.(?:br|sp|in|ti|sk|ce|fi|nf)\d{0,2}|X(?:[0-9A-Fa-f]{2})+")
+# python-hl7 decodes a formatting escape as ``int(text after the three
+# characters)``, which also takes a sign, spaces and underscores
+# (``\.in+999999999\``, ``\.sp 999999999\``, ``\.sp99_999_999\``) and raises on
+# anything else (``\.spx\``). So a formatting directive is accepted only as
+# the directive and 0 to 2 ASCII digits and nothing more (HL7 sets no maximum;
+# two digits are this project's policy). The spec's signed counts such as
+# ``\.in+4\`` are refused too, for now.
+_DIRECTIVE_RE = re.compile(r"\.(?:br|sp|in|ti|sk|ce|fi|nf)[0-9]{0,2}")
+_DIRECTIVE_NAMES = frozenset({".br", ".sp", ".in", ".ti", ".sk", ".ce", ".fi", ".nf"})
+# Characters one repeat decodes to, as python-hl7 maps them.
+_DIRECTIVE_WIDTH = {".br": 1, ".sp": 1, ".fi": 0, ".nf": 0, ".in": 4, ".ti": 4, ".sk": 1, ".ce": 1}
 
-# Bound escape sequence repeat counts: more than two digits is refused.
-_COUNT_ESCAPE = r"\.(?:br|sp|in|ti|sk|ce|fi|nf)\d{3,}"
+
+def _leaf_chars(leaf: str, esc: str) -> int:
+    """The characters ``leaf`` (text with no field, repetition, component or
+    subcomponent separator) decodes to, at most; raise HL7ParseError for a
+    formatting escape that is not a directive and 0 to 2 digits."""
+    parts = leaf.split(esc)
+    total = len(parts[0])
+    for n in range(1, len(parts)):
+        part = parts[n]
+        if n % 2 == 0:
+            total += len(part)  # text between two sequences
+            continue
+        if n == len(parts) - 1:
+            total += len(part) + 1  # an escape with no closing one: not a sequence
+            continue
+        if part[:3] in _DIRECTIVE_NAMES:
+            if _DIRECTIVE_RE.fullmatch(part) is None:
+                raise HL7ParseError("not accepted: escape sequence repeat count out of range")
+            total += _DIRECTIVE_WIDTH[part[:3]] * (int(part[3:]) if len(part) > 3 else 1)
+        else:
+            total += len(part)  # a bound: every other sequence decodes to no more than it is
+    return total
+
+
+def check_escape_bounds(normalized: str, message: hl7.Message) -> None:
+    """Refuse a message whose formatting escapes python-hl7 could not decode
+    safely (see ``_DIRECTIVE_RE``) or would decode to more than
+    ``MAX_FIELD_CHARS`` in a field or ``MAX_DECODED_CHARS`` in the message.
+    Reads the text the way python-hl7 unescapes it: each leaf, the text between
+    field, repetition, component and subcomponent separators, on its own."""
+    esc = message.esc
+    if not esc or esc not in normalized:
+        return
+    seps = {c for c in message.separators if c != esc and c != "\r"}
+    seps.discard("")
+    field_sep = message.separators[1]
+    leaf_split = re.compile("[" + re.escape("".join(sorted(seps - {field_sep}))) + "]")
+    total = 0
+    for line in normalized.split("\r"):
+        if esc not in line:
+            total += len(line)
+            continue
+        for fld in line.split(field_sep):
+            if esc not in fld:
+                size = len(fld) + 1
+            else:
+                size = sum(_leaf_chars(leaf, esc) for leaf in leaf_split.split(fld)) + 1
+            if size > MAX_FIELD_CHARS:
+                raise HL7RefusedError(f"a field decodes to more than {MAX_FIELD_CHARS} characters")
+            total += size
+        if total > MAX_DECODED_CHARS:
+            raise HL7RefusedError(
+                f"the message decodes to more than {MAX_DECODED_CHARS} characters"
+            )
+
+
+_ESCAPE_OK = re.compile(r"[FRSTEHN]|\.(?:br|sp|in|ti|sk|ce|fi|nf)[0-9]{0,2}|X(?:[0-9A-Fa-f]{2})+")
 
 
 def has_malformed_escape(raw: str, esc: str) -> bool:
@@ -432,7 +540,9 @@ def control_id_of(raw: bytes) -> str:
         first.encode("utf-8")  # a lone surrogate is a byte that was not UTF-8
         # Not parse_hl7: a second message joined onto this line must not hide
         # the first one's id, which a refusal can then echo.
-        value = bounded_field(_parse_checked(normalize_segments(first)), "MSH-10")
+        value = bounded_field(
+            _parse_checked(normalize_segments(first), bound_escapes=False), "MSH-10"
+        )
     except (HL7ParseError, UnicodeError, ValueError, IndexError, KeyError):
         return ""
     return normalize_control_id(value) if value is not None else ""
@@ -447,26 +557,46 @@ def get_version(message: hl7.Message) -> str:
     return get_field(message, "MSH-12") or "2.3"
 
 
+def _segment_field(
+    segments: Any, number: int, field_num: int, *, repetition: int = 1, component: int = 1
+) -> str:
+    """``get_field`` on segment ``number`` of ``segments`` (a message's segments
+    of one id, fetched once). A loop over a message's segments uses this, not
+    ``get_field``, which scans every segment of the message at each call."""
+    try:
+        value = segments(number).extract_field(number, field_num, repetition, component, None)
+    except (KeyError, IndexError):
+        return ""
+    return str(value).strip()
+
+
 def get_mrn(message: hl7.Message) -> str | None:
     """PID-3 component 1 of the repetition ``pick_mrn_repetition`` chooses:
     '' when PID-3 is empty, None when PID-3 is typed and holds no MR."""
     reps = get_repetition_count(message, "PID-3")
     if reps == 0:
         return ""
-    types = [get_field(message, "PID-3", repetition=n, component=5) for n in range(1, reps + 1)]
+    try:
+        pid = message.segments("PID")
+    except KeyError:
+        return ""
+    types = [_segment_field(pid, 1, 3, repetition=n, component=5) for n in range(1, reps + 1)]
     chosen = pick_mrn_repetition(types)
     if chosen is None:
         return None
-    return get_field(message, "PID-3", repetition=chosen, component=1)
+    return _segment_field(pid, 1, 3, repetition=chosen, component=1)
 
 
 def collect_obx_text(message: hl7.Message) -> str:
     """Join the text of all TX/FT/ST OBX segments, one line per segment."""
+    try:
+        obx = message.segments("OBX")
+    except KeyError:
+        return ""
     lines: list[str] = []
-    for i in range(1, get_segment_count(message, "OBX") + 1):
-        value_type = get_field(message, "OBX-2", segment_num=i)
-        if value_type in ("TX", "FT", "ST", ""):
-            text = get_field(message, "OBX-5", segment_num=i)
+    for i in range(1, len(obx) + 1):
+        if _segment_field(obx, i, 2) in ("TX", "FT", "ST", ""):
+            text = _segment_field(obx, i, 5)
             if text:
                 lines.append(text)
     return "\n".join(lines)

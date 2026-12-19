@@ -9,6 +9,24 @@ profile format may still change between minor versions.
 
 ### Fixed
 
+- Formatting escapes with a huge or odd repeat count no longer make the
+  listener build gigabytes of text or fail with `internal_error`. python-hl7
+  reads the count with `int()`, which also takes a sign, spaces and
+  underscores, so `\.in+999999999\`, `\.sp 999999999\` and `\.sp99_999_999\`
+  (and `\.spx\`, which raised an uncaught `ValueError`) are now refused as a
+  `parse_error`: a formatting escape (`\.br`, `\.sp`, `\.in`, `\.ti`, `\.sk`,
+  `\.ce`, `\.fi`, `\.nf`) is accepted only with 0 to 2 ASCII digits, as
+  `has_malformed_escape` already required. Signed counts (the spec's own
+  `\.in+4\`) are refused for now. A message is also refused when it holds more
+  than 20,000 segments, a field with 1,000 repetitions or more, a field that
+  decodes to more than 1,000,000 characters or a message that decodes to more
+  than 4,000,000 (a few formatting escapes could decode to tens of megabytes,
+  echoed in the ACK and stored). Reading the OBX lines and PID-3 of a message
+  no longer scans every segment for each field (a long ORU took minutes).
+- A third party's ACK with a long repeat count in a field is read again: `send`
+  and `replay` reported such an accepted message as failed. A reply is read
+  only through bounded reads, which decode no formatting escape.
+
 - An empty segment line (a doubled terminator such as CR CR or CR LF CR LF)
   inside a message no longer makes every field read as empty. Both listeners
   answered AR `missing_control_id` for such a message, `lint` named the
