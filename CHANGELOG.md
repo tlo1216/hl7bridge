@@ -16,30 +16,31 @@ Affects hl7bridge 0.5.0 and 0.6.0 (the only releases on PyPI); fixed in
 on mutual TLS, 0.6.0 and later) until you can.
 
 - A small unauthenticated MLLP frame could make `listen` (store mode and
-  `--target fhir` direct mode, which parses on a thread pool) allocate
-  gigabytes or burn minutes of CPU. Any peer that can connect to the listener
-  port is enough: the header fields read first (MSH-3, MSH-9, MSH-10,
-  MSH-12) are read before the sending and receiving facility is matched, so no
-  known facility name is needed. The causes: python-hl7 reads a formatting
-  escape's repeat count with `int()`, so an oversized or signed count makes it
-  build gigabytes; it builds one object for every field, repetition,
-  component and subcomponent separator, so a megabyte of separators costs
-  about 160 MB and 8 s; the mappers rescanned every segment for each field, so
-  a message of hundreds of thousands of OBX lines took minutes in the event
-  loop; and the error reply parsed a whole oversized MSH line to find the
-  control id. The listener binds `127.0.0.1` by default and SECURITY.md says
-  not to expose it; if you did, treat 0.5.0 and 0.6.0 as exposed. `lint`,
-  `explain` and `to-fhir` read files you hold and are affected only by files
-  you give them. A frame at the new limits can still cost about 2 s and 40 MB
-  before it is refused.
-- With python-hl7 0.5 or newer, python-hl7 itself logs a bad escape sequence
-  with the whole field text (in 0.6.1, on the `hl7.util` logger). A default
-  install of hl7bridge 0.5.0 or 0.6.0 resolves python-hl7 0.6.1 (the range was
-  `hl7>=0.4.5`), and the filter in those releases covered python-hl7's loggers
-  only by the names of python-hl7 0.4, so library users and anyone running the
-  listener with their own logging configuration (not the `hl7bridge` CLI
-  handler, which withholds it) could write patient text to their logs. 0.6.1
-  withholds those records and limits the range to `hl7>=0.4.5,<0.7`.
+  `--target fhir` direct mode, which parses on a thread pool) allocate a very
+  large amount of memory or burn minutes of CPU. Any peer that can connect to
+  the listener port is enough for the memory and header paths: the header
+  fields read before the message is routed to a facility are parsed for every
+  peer, so no known facility name is needed. The causes: python-hl7 reads a
+  formatting escape's repeat count with `int()`, so an oversized or signed
+  count makes it build a very large string; it builds one object for every
+  separator in a message, so very large frames of separators cost a great deal
+  of memory and time; in 0.6.0 the error reply parsed a whole oversized
+  header line to find the control id (0.5.0 answered UNKNOWN there); and,
+  once a message matched a configured facility and message type (store mode
+  and direct mode alike), the mappers rescanned every segment for each field,
+  so very many segments took minutes in the event loop. The listener binds
+  `127.0.0.1` by default and SECURITY.md says not to expose it; if you did,
+  treat 0.5.0 and 0.6.0 as exposed. `lint`, `explain` and `to-fhir` read files
+  you hold and are affected only by files you give them. A frame just inside
+  the new limits is accepted and can still cost about 2 s and 40 MB.
+- With python-hl7 0.6.1 (the version a default install resolves, because the
+  range was `hl7>=0.4.5`), python-hl7 itself logs a bad escape sequence with
+  the whole field text on the `hl7.util` logger. The filter in 0.5.0 and
+  0.6.0 covered python-hl7's loggers only by the names python-hl7 0.4.5 used, so
+  library users and anyone running the listener with their own logging
+  configuration (not the `hl7bridge` CLI handler, which withholds it) could
+  write patient text to their logs. 0.6.1 withholds those records and limits
+  the range to `hl7>=0.4.5,<0.7`. (python-hl7 0.5.x was not checked.)
 
 ### Now refused
 
@@ -65,9 +66,8 @@ unparseable) for input 0.6.0 accepted:
 
 ### Fixed
 
-- python-hl7 0.5 and later name their loggers after the module (`hl7.util`
-  in 0.6.1, which logs a bad escape with the whole field text; its other
-  modules may log too), which the PHI log filter did not cover:
+- python-hl7 0.6.1 names its loggers after the module (`hl7.util` logs a bad
+  escape with the whole field text; its other modules may log too), which the PHI log filter did not cover:
   a plain handler (a library user's own) saw patient text, and the CLI saw it
   only through its handler filter. One sanitizing handler on the `hl7` logger
   now rewrites every record below it (also a logger created later) and hands
@@ -91,11 +91,11 @@ unparseable) for input 0.6.0 accepted:
   listeners; `explain` applies the segment, field, repetition and separator
   limits and the MSH-2 rule, not the escape and decoded-length limits) when it holds more than 20,000 segments, more than
   1,000 fields in a segment, more than 250,000 separators of all four kinds
-  (python-hl7 builds an object, about 160 bytes, for each one: a megabyte
-  frame of separators was 160 MB), a field with more than
+  (python-hl7 builds an object, about 160 bytes, for each one: a large
+  frame of separators cost a great deal of memory), a field with more than
   1,000 repetitions, a field holding an escape that decodes to more than
   1,000,000 characters, or a message whose decoded text is over 4,000,000
-  (a few formatting escapes could decode to tens of megabytes, echoed in the
+  (a few formatting escapes could decode to a very large text, echoed in the
   ACK and stored). The error reply no longer parses a whole oversized MSH
   line to find the control id (only its first ten fields; an id over 200
   characters names none). The escape bounds are checked on each component, on each
