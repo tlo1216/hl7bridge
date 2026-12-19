@@ -11,50 +11,63 @@ profile format may still change between minor versions.
 
 ### Security
 
-Affects hl7bridge 0.6.0 and earlier; fixed in 0.6.1. Upgrade, or put a
-network allowlist in front of the listener until you can.
+Affects hl7bridge 0.5.0 and 0.6.0 (the only releases on PyPI); fixed in
+0.6.1. Upgrade, or put a network allowlist in front of the listener (or turn
+on mutual TLS, 0.6.0 and later) until you can.
 
 - A small unauthenticated MLLP frame could make `listen` (store mode and
-  `--target fhir` direct mode alike) allocate gigabytes or burn minutes of CPU.
-  Any peer that can connect to the listener port is enough: the fields that
-  trigger it (MSH-3, MSH-9, MSH-10, MSH-12) are read before the sending and
-  receiving facility is matched, so no known facility name is needed. python-hl7
-  reads a formatting escape's repeat count with `int()`, so `\.in+999999999\`
-  (about 4 GB), a one megabyte frame of `^` or `|^` (160 MB, 8 s), a message of
-  hundreds of thousands of OBX lines (minutes in the event loop) and a long
-  MSH line parsed for the error reply's control id all cost far more than they
-  send. The listener binds `127.0.0.1` by default and SECURITY.md says not to
-  expose it; if you did, treat 0.6.0 as exposed. `lint`, `explain` and
-  `to-fhir` read files you hold and are affected only by files you give them.
-- With python-hl7 0.5 or newer, a bad escape or stray segment is logged by
-  python-hl7 itself with the whole field text. A default install of hl7bridge
-  0.6.0 resolves python-hl7 0.6.1 (the range was `hl7>=0.4.5`), so library
-  users and anyone running the listener with their own logging
-  configuration (not the `hl7bridge` CLI handler, which withholds it) could
-  write patient text to their logs. 0.6.1 withholds those records and limits
-  the range to `hl7>=0.4.5,<0.7`.
+  `--target fhir` direct mode, which parses on a thread pool) allocate
+  gigabytes or burn minutes of CPU. Any peer that can connect to the listener
+  port is enough: the header fields read first (MSH-3, MSH-9, MSH-10,
+  MSH-12) are read before the sending and receiving facility is matched, so no
+  known facility name is needed. The causes: python-hl7 reads a formatting
+  escape's repeat count with `int()`, so an oversized or signed count makes it
+  build gigabytes; it builds one object for every field, repetition,
+  component and subcomponent separator, so a megabyte of separators costs
+  about 160 MB and 8 s; the mappers rescanned every segment for each field, so
+  a message of hundreds of thousands of OBX lines took minutes in the event
+  loop; and the error reply parsed a whole oversized MSH line to find the
+  control id. The listener binds `127.0.0.1` by default and SECURITY.md says
+  not to expose it; if you did, treat 0.5.0 and 0.6.0 as exposed. `lint`,
+  `explain` and `to-fhir` read files you hold and are affected only by files
+  you give them. A frame at the new limits can still cost about 2 s and 40 MB
+  before it is refused.
+- With python-hl7 0.5 or newer, python-hl7 itself logs a bad escape sequence
+  with the whole field text (in 0.6.1, on the `hl7.util` logger). A default
+  install of hl7bridge 0.5.0 or 0.6.0 resolves python-hl7 0.6.1 (the range was
+  `hl7>=0.4.5`), and the filter in those releases covered python-hl7's loggers
+  only by the names of python-hl7 0.4, so library users and anyone running the
+  listener with their own logging configuration (not the `hl7bridge` CLI
+  handler, which withholds it) could write patient text to their logs. 0.6.1
+  withholds those records and limits the range to `hl7>=0.4.5,<0.7`.
 
 ### Now refused
 
 A 0.6.1 listener answers AR `parse_error` (or a command reports the message as
 unparseable) for input 0.6.0 accepted:
 
-- a formatting escape with a signed, spaced or long count: `\.in+4\` (the spec's
-  own example), `\.sp 5\`, `\.sp100\`; only 0 to 2 ASCII digits are read
-  (signed counts may return in a later release);
+- a formatting escape (line break, spacing, indent, centre, fill) whose repeat
+  count has a sign (including the form the HL7 specification itself shows), a
+  space, an underscore or a letter, or more than two digits; only 0 to 2
+  ASCII digits are read (signed counts may return in a later release);
 - an MSH-2 that is not four or five distinct ASCII punctuation characters other
   than MSH-1;
 - more than 20,000 segments, 1,000 fields in a segment, 1,000 repetitions in a
   field, 250,000 separators in a message, or a field or message whose escapes
   decode to more than 1,000,000 or 4,000,000 characters;
+- a segment that does not start with a three-character id and the field
+  separator: a raw line break inside a value (a continuation line), a trailing
+  Ctrl-Z or NUL line, a byte-order mark or NUL before a segment id, and a
+  second message header inside a value (a message that lost its segment
+  terminator);
 - a batch or file wrapper (BHS, BTS, FHS, FTS), which 0.6.0 answered AA, and two
   messages in one frame (details under Fixed).
 
 ### Fixed
 
-- python-hl7 0.5 and later log a bad escape or a stray segment with the whole
-  field text on loggers named after their module (`hl7.util`,
-  `hl7.containers`, `hl7.mllp.*`), which the PHI log filter did not cover:
+- python-hl7 0.5 and later name their loggers after the module (`hl7.util`
+  in 0.6.1, which logs a bad escape with the whole field text; its other
+  modules may log too), which the PHI log filter did not cover:
   a plain handler (a library user's own) saw patient text, and the CLI saw it
   only through its handler filter. One sanitizing handler on the `hl7` logger
   now rewrites every record below it (also a logger created later) and hands
@@ -69,18 +82,17 @@ unparseable) for input 0.6.0 accepted:
 - Formatting escapes with a huge or odd repeat count no longer make the
   listener build gigabytes of text or fail with `internal_error`. python-hl7
   reads the count with `int()`, which also takes a sign, spaces and
-  underscores, so `\.in+999999999\`, `\.sp 999999999\` and `\.sp99_999_999\`
-  (and `\.spx\`, which raised an uncaught `ValueError`) are now refused as a
-  `parse_error`: a formatting escape (`\.br`, `\.sp`, `\.in`, `\.ti`, `\.sk`,
+  underscores, and raises on anything else (an uncaught `ValueError`); all of
+  those are now refused as a `parse_error`: a formatting escape (`\.br`, `\.sp`, `\.in`, `\.ti`, `\.sk`,
   `\.ce`, `\.fi`, `\.nf`) is accepted only with 0 to 2 ASCII digits (0.6.0
-  accepted any number of digits on the listener paths). Signed counts (the spec's own
-  `\.in+4\`) are refused for now. A message is also refused (on every path that reads a
+  accepted any number of digits on the listener paths). Signed counts (the form the
+  specification itself shows) are refused for now. A message is also refused (on every path that reads a
   message, files and the `lint` and `to-fhir` commands included, not only the
   listeners; `explain` applies the segment, field, repetition and separator
   limits and the MSH-2 rule, not the escape and decoded-length limits) when it holds more than 20,000 segments, more than
   1,000 fields in a segment, more than 250,000 separators of all four kinds
-  (python-hl7 builds an object, about 160 bytes, for each one: one frame of
-  `^` was 160 MB), a field with more than
+  (python-hl7 builds an object, about 160 bytes, for each one: a megabyte
+  frame of separators was 160 MB), a field with more than
   1,000 repetitions, a field holding an escape that decodes to more than
   1,000,000 characters, or a message whose decoded text is over 4,000,000
   (a few formatting escapes could decode to tens of megabytes, echoed in the
@@ -90,7 +102,7 @@ unparseable) for input 0.6.0 accepted:
   repetition and on the whole field, since the mappers read a whole
   repetition. MSH-2 must be four or five distinct ASCII punctuation
   characters other than MSH-1 (a message with a letter, a repeat or a short
-  MSH-2 such as `MSH|^|` was read with python-hl7's defaults, which moved the
+  MSH-2 was read with python-hl7's defaults, which moved the
   escape character and the repetition separator out from under these checks);
   such a message is a `parse_error`. Reading the OBX lines and PID-3 of a
   message, and every field the FHIR mappers read, no longer scans every

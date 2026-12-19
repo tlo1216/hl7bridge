@@ -38,8 +38,8 @@ fixes.
 - **Logs and error text hold no patient data.** This is enforced by
   `tests/unit/test_phi_logging.py`. Reports printed to stdout do show
   identifiers such as accessions and MRNs; treat that output as you would
-  the data itself. For library users: importing `hl7bridge.ingest.parser` (the listeners, the mappers and the FHIR
-  client do) puts a sanitizing
+  the data itself. For library users: importing `hl7bridge.ingest.parser` or constructing the FHIR client (the
+  listeners and the mappers do the first) puts a sanitizing
   handler on the `hl7` logger (python-hl7 quotes message text in its log
   records), turns `propagate` off there and passes the rewritten record to
   the root handlers. A `logging.config.dictConfig` that names `hl7` removes
