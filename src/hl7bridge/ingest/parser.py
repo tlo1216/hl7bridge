@@ -203,20 +203,60 @@ MAX_REPETITIONS = 1_000
 # and the store echo them).
 MAX_FIELD_CHARS = 1_000_000
 MAX_DECODED_CHARS = 4_000_000
+# python-hl7 builds one Field object for each field separator, so a frame of
+# a million separators makes a million objects. A real segment holds at most
+# a few hundred fields (1,000 is unheard of); the message limit allows 20
+# fields for each of the most segments a message may hold.
+MAX_FIELDS_PER_SEGMENT = 1_000
+MAX_FIELDS = 400_000
+
+
+def check_encoding_characters(segments: list[str]) -> None:
+    """Raise HL7RefusedError unless the first MSH names its encoding
+    characters (MSH-2) the way python-hl7 and every bound here assume: four
+    or five distinct ASCII punctuation characters, none the field separator.
+    python-hl7 reads a short or odd MSH-2 with its defaults (``~``), a letter
+    as a separator shifts the parity of every escape, and a repeated one is an
+    assertion error, so no other reading of the message is trusted. The
+    refusal names no value."""
+    for segment in segments:
+        if not segment.startswith("MSH"):
+            continue
+        if len(segment) < 4:
+            return  # python-hl7 refuses it
+        sep = segment[3]
+        end = segment.find(sep, 4)
+        enc = segment[4:] if end < 0 else segment[4:end]
+        if (
+            len(enc) not in (4, 5)
+            or len(set(enc)) != len(enc)
+            or sep in enc
+            or any(c not in _PUNCTUATION for c in enc)
+        ):
+            raise HL7RefusedError(
+                "MSH-2 is not four or five distinct punctuation characters other than MSH-1"
+            )
+        return
 
 
 def _check_repetitions(prepared: list[str]) -> None:
-    """Raise HL7RefusedError when a field holds more than ``MAX_REPETITIONS``
-    repetitions (the repetition separator is MSH-2's second character)."""
+    """Raise HL7RefusedError when a segment holds too many fields (more than
+    ``MAX_FIELDS_PER_SEGMENT``, or ``MAX_FIELDS`` in the message) or a field
+    more than ``MAX_REPETITIONS`` repetitions. Runs after
+    ``check_encoding_characters``: the repetition separator is MSH-2's second
+    character."""
     separator = _first_separator(prepared)
     if not separator:
         return
     msh = next(s for s in prepared if s.startswith("MSH"))
-    if len(msh) < 6 or msh[5] == separator:
-        return
-    rep = msh[5]
+    rep = msh[5] if len(msh) > 5 else ""
+    fields = 0
     for segment in prepared:
-        if segment.count(rep) < MAX_REPETITIONS:
+        count = segment.count(separator)
+        fields += count
+        if count > MAX_FIELDS_PER_SEGMENT or fields > MAX_FIELDS:
+            raise HL7RefusedError("too many fields in a segment or in the message")
+        if not rep or segment.count(rep) < MAX_REPETITIONS:
             continue
         if any(f.count(rep) >= MAX_REPETITIONS for f in segment.split(separator)):
             raise HL7RefusedError(f"a field repeats more than {MAX_REPETITIONS} times")
@@ -242,6 +282,7 @@ def check_one_message(normalized: str) -> None:
         raise HL7RefusedError(f"more than {MAX_SEGMENTS} segments")
     check_segment_ids(segments)
     prepared = _prepared(segments)
+    check_encoding_characters(prepared)
     _check_repetitions(prepared)
     first = -1
     offset = 0
@@ -264,6 +305,8 @@ def _parse_checked(normalized: str, *, bound_escapes: bool = True) -> hl7.Messag
     escape bounds (``check_escape_bounds``) are skipped only by callers that
     read nothing but through ``bounded_field`` or ``raw_field``, which decode
     no formatting escape."""
+    if bound_escapes:
+        check_encoding_characters(_prepared(normalized.split("\r")))
     try:
         message = hl7.parse(normalized)
     except (hl7.ParseException, ValueError, IndexError) as exc:
@@ -402,10 +445,15 @@ def check_escape_bounds(normalized: str, message: hl7.Message) -> None:
     esc = message.esc
     if not esc or esc not in normalized:
         return
-    seps = {c for c in message.separators if c != esc and c != "\r"}
-    seps.discard("")
-    field_sep = message.separators[1]
-    leaf_split = re.compile("[" + re.escape("".join(sorted(seps - {field_sep}))) + "]")
+    field_sep, rep_sep, comp_sep, sub_sep = (
+        message.separators[1],
+        message.separators[2],
+        message.separators[3],
+        message.separators[4],
+    )
+    if len({esc, field_sep, rep_sep, comp_sep, sub_sep}) != 5:
+        raise HL7RefusedError("MSH-2 is not four or five distinct punctuation characters")
+    leaf_split = re.compile("[" + re.escape(rep_sep + comp_sep + sub_sep) + "]")
     total = 0
     for line in normalized.split("\r"):
         if esc not in line:
@@ -415,7 +463,12 @@ def check_escape_bounds(normalized: str, message: hl7.Message) -> None:
             if esc not in fld:
                 size = len(fld) + 1
             else:
-                size = sum(_leaf_chars(leaf, esc) for leaf in leaf_split.split(fld)) + 1
+                # python-hl7 unescapes a leaf (``get_field``), the mappers a
+                # whole repetition (``FieldReader.text``) and the malformed
+                # check reads the whole field: bound the text at every level.
+                leaves = sum(_leaf_chars(leaf, esc) for leaf in leaf_split.split(fld))
+                reps = sum(_leaf_chars(r, esc) for r in fld.split(rep_sep))
+                size = max(leaves, reps, _leaf_chars(fld, esc)) + 1
             if size > MAX_FIELD_CHARS:
                 raise HL7RefusedError(f"a field decodes to more than {MAX_FIELD_CHARS} characters")
             total += size

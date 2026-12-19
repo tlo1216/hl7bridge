@@ -17,18 +17,12 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Iterator
 from contextlib import contextmanager
+from typing import Any
 
 import hl7
 
 from ..errors import MappingError
-from ..ingest.parser import (
-    get_field,
-    get_repetition_count,
-    get_segment_count,
-    has_malformed_escape,
-    raw_field,
-    split_field_ref,
-)
+from ..ingest.parser import has_malformed_escape, split_field_ref
 
 
 class FieldReader:
@@ -36,6 +30,9 @@ class FieldReader:
         self._message = message
         self._mapper = "message"
         self._checked: set[tuple[str, int]] = set()
+        # python-hl7 scans every segment of the message to list the segments
+        # of one id, so a read per OBX line would be quadratic: list them once.
+        self._by_id: dict[str, Any] = {}
         self.touched: dict[str, set[str]] = defaultdict(set)
 
     @contextmanager
@@ -48,12 +45,35 @@ class FieldReader:
         finally:
             self._mapper = saved
 
+    def _segments(self, segment_id: str) -> Any:
+        """The message's segments of one id (None when it has none), listed once."""
+        if segment_id not in self._by_id:
+            try:
+                self._by_id[segment_id] = self._message.segments(segment_id)
+            except KeyError:
+                self._by_id[segment_id] = None
+        return self._by_id[segment_id]
+
+    def _raw(self, ref: str, seg: int) -> str:
+        """The field as sent, still escaped, with its repetitions; '' when absent."""
+        segment_id, field_num = split_field_ref(ref)
+        segments = self._segments(segment_id)
+        if segments is None:
+            return ""
+        try:
+            segment = segments[seg - 1]
+        except IndexError:
+            return ""
+        if field_num >= len(segment):
+            return ""
+        return str(segment[field_num])
+
     def _touch(self, ref: str, seg: int) -> None:
         split_field_ref(ref)  # a bad reference is a bug: raise, do not record it
         self.touched[self._mapper].add(ref)
         if (ref, seg) in self._checked:
             return
-        if has_malformed_escape(raw_field(self._message, ref, segment_num=seg), self._message.esc):
+        if has_malformed_escape(self._raw(ref, seg), self._message.esc):
             raise MappingError(ref, "holds a malformed escape sequence", segment=seg)
         self._checked.add((ref, seg))
 
@@ -63,14 +83,15 @@ class FieldReader:
         """The unescaped value of one component, or '' when absent. ``sub``
         picks one subcomponent of it (1-based)."""
         self._touch(ref, seg)
-        return get_field(
-            self._message,
-            ref,
-            repetition=rep,
-            component=comp,
-            segment_num=seg,
-            subcomponent=sub,
-        )
+        segment_id, field_num = split_field_ref(ref)
+        segments = self._segments(segment_id)
+        if segments is None:
+            return ""
+        try:
+            value = segments(seg).extract_field(seg, field_num, rep, comp, sub)
+        except (KeyError, IndexError):
+            return ""
+        return str(value).strip()
 
     def text(self, ref: str, *, rep: int = 1, seg: int = 1) -> str:
         """One whole repetition as text, unescaped, or '' when absent.
@@ -80,7 +101,7 @@ class FieldReader:
         ``^`` in a report line does not cut the line short.
         """
         self._touch(ref, seg)
-        raw = raw_field(self._message, ref, segment_num=seg)
+        raw = self._raw(ref, seg)
         reps = raw.split(self._message.separators[2]) if raw else []
         if rep > len(reps):
             return ""
@@ -89,11 +110,13 @@ class FieldReader:
     def repetitions(self, ref: str, *, seg: int = 1) -> int:
         """How many repetitions the field holds (0 when it is empty or absent)."""
         self._touch(ref, seg)
-        return get_repetition_count(self._message, ref, segment_num=seg)
+        raw = self._raw(ref, seg)
+        return len(raw.split(self._message.separators[2])) if raw else 0
 
     def count(self, segment: str) -> int:
         """How many segments of this kind the message holds."""
-        return get_segment_count(self._message, segment)
+        segments = self._segments(segment)
+        return len(segments) if segments is not None else 0
 
     def order(self) -> list[str]:
         """Segment ids in message order."""

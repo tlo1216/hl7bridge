@@ -17,16 +17,25 @@ profile format may still change between minor versions.
   `parse_error`: a formatting escape (`\.br`, `\.sp`, `\.in`, `\.ti`, `\.sk`,
   `\.ce`, `\.fi`, `\.nf`) is accepted only with 0 to 2 ASCII digits, as
   `has_malformed_escape` already required. Signed counts (the spec's own
-  `\.in+4\`) are refused for now. A message is also refused when it holds more
-  than 20,000 segments, a field with 1,000 repetitions or more, a field that
-  decodes to more than 1,000,000 characters or a message that decodes to more
-  than 4,000,000 (a few formatting escapes could decode to tens of megabytes,
-  echoed in the ACK and stored). Reading the OBX lines and PID-3 of a message
-  no longer scans every segment for each field (a long ORU took minutes).
+  `\.in+4\`) are refused for now. A message is also refused (on every path that reads a
+  message, files and the `lint`, `explain` and `to-fhir` commands included,
+  not only the listeners) when it holds more than 20,000 segments, more than
+  1,000 fields in a segment or 400,000 in the message, a field with more than
+  1,000 repetitions, a field holding an escape that decodes to more than
+  1,000,000 characters, or a message whose decoded text is over 4,000,000
+  (a few formatting escapes could decode to tens of megabytes, echoed in the
+  ACK and stored). The escape bounds are checked on each component, on each
+  repetition and on the whole field, since the mappers read a whole
+  repetition. MSH-2 must be four or five distinct ASCII punctuation
+  characters other than MSH-1 (a message with a letter, a repeat or a short
+  MSH-2 such as `MSH|^|` was read with python-hl7's defaults, which moved the
+  escape character and the repetition separator out from under these checks);
+  such a message is a `parse_error`. Reading the OBX lines and PID-3 of a
+  message, and every field the FHIR mappers read, no longer scans every
+  segment for each field (a long ORU took minutes).
 - A third party's ACK with a long repeat count in a field is read again: `send`
   and `replay` reported such an accepted message as failed. A reply is read
   only through bounded reads, which decode no formatting escape.
-
 - An empty segment line (a doubled terminator such as CR CR or CR LF CR LF)
   inside a message no longer makes every field read as empty. Both listeners
   answered AR `missing_control_id` for such a message, `lint` named the

@@ -3,6 +3,7 @@ are bounded for every field, on the inbound path; a reply is read as before."""
 
 from __future__ import annotations
 
+import contextlib
 import time
 import tracemalloc
 
@@ -93,11 +94,11 @@ def test_bad_count_refused_in_any_field() -> None:
         parse_hl7(raw)
 
 
-def test_a_sequence_split_by_a_separator_is_not_one_sequence() -> None:
-    # python-hl7 unescapes each component on its own: this holds no complete
-    # sequence, so it decodes to nothing harmful and is read as before.
-    message = parse_hl7(_msg("a\\.in+99^99\\b"))
-    assert get_field(message, "OBX-5").startswith("a")  # the tail is kept or dropped by version
+def test_a_sequence_split_by_a_separator_is_still_bounded() -> None:
+    # python-hl7 unescapes each component, the mappers a whole repetition: the
+    # text is read at every level, so the whole-field reading refuses it.
+    with pytest.raises(HL7ParseError):
+        parse_hl7(_msg("a\\.in+99^99\\b"))
 
 
 @pytest.mark.parametrize("body", ["sp", "sp2", "in99", "br", "ti0", "fi", "nf", "sk5", "ce10"])
@@ -212,3 +213,120 @@ def test_decoded_length_cap_per_message() -> None:
 def test_a_long_plain_report_is_accepted() -> None:
     text = "x" * 900_000
     assert len(get_field(parse_hl7(_msg(text)), "OBX-5")) == 900_000
+
+
+# Round 2: MSH-2, repetition-level escapes, field counts, one-pass mappers.
+
+_F1 = (
+    "MSH|^E\\&|RIS|HOSPA|HL7BRIDGE|HUB|20261007120000||ORU^R01|F1X|T|2.3\r"
+    "PID|1||SA1001^^^HOSPA^MR||ZZZSAMPLE^ONE||19800101|F\r"
+    "OBR|1|PL1|ACCQ001|71046^XR^local|R||20261007110000|||||||||||||||20261007120000||CR|F\r"
+    "OBX|1|TX|RPT^Text||\\E\\^\\F\\.in999999999\\E\\||||||F\r"
+)
+
+
+def test_the_round_two_payload_is_refused_before_anything_decodes_it() -> None:
+    from hl7bridge.errors import MappingError
+    from hl7bridge.v2fhir import message_to_bundle
+
+    tracemalloc.start()
+    with pytest.raises(HL7ParseError):
+        parse_hl7(_F1)
+    with pytest.raises(MappingError):
+        message_to_bundle(_F1, _registry())
+    _, peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    assert peak < 5_000_000
+
+
+def _registry():
+
+    from hl7bridge.config import HospitalRegistry
+    from hl7bridge.profiles import BUNDLED_PROFILES
+
+    return HospitalRegistry.load_dir(BUNDLED_PROFILES)
+
+
+@pytest.mark.parametrize(
+    "msh",
+    [
+        "MSH|^|A|B|C|D|20260101||ORU^R01|X1|P|2.5",  # short MSH-2
+        "MSH|^^^^|A|B|C|D|20260101||ORU^R01|X1|P|2.5",  # repeated characters
+        "MSH|^~\\|A|B|C|D|20260101||ORU^R01|X1|P|2.5",  # three characters
+        "MSH|^E\\&|A|B|C|D|20260101||ORU^R01|X1|P|2.5",  # a letter
+        "MSH|^~\\&~|A|B|C|D|20260101||ORU^R01|X1|P|2.5",  # a repeat in five
+        "MSH|^~\\&#!|A|B|C|D|20260101||ORU^R01|X1|P|2.5",  # six
+        "MSH|^~|\\&|A|B|C|D|20260101||ORU^R01|X1|P|2.5",  # two, then a field
+        "MSH|^~\\ |A|B|C|D|20260101||ORU^R01|X1|P|2.5",  # a space
+        "MSH|^~\\\u00e9|A|B|C|D|20260101||ORU^R01|X1|P|2.5",  # not ASCII
+        "MSH||~\\&|A|B|C|D|20260101||ORU^R01|X1|P|2.5",  # the field separator
+    ],
+)
+def test_bad_msh2_is_a_value_free_parse_error(msh: str) -> None:
+    with pytest.raises(HL7ParseError) as info:
+        parse_hl7(msh + "\rPID|1||123\r")
+    assert type(info.value) is HL7RefusedError or "MSH" in str(info.value)
+    assert "ORU" not in str(info.value)
+
+
+def test_four_and_five_character_msh2_are_accepted() -> None:
+    parse_hl7("MSH|^~\\&|A|B|C|D|20260101||ORU^R01|X1|P|2.5\rPID|1||123\r")
+    parse_hl7("MSH|^~\\&#|A|B|C|D|20260101||ORU^R01|X1|P|2.5\rPID|1||123\r")
+    parse_hl7("MSH#^~\\&#A#B#C#D#20260101##ORU^R01#X1#P#2.5\rPID#1##123\r")
+
+
+def test_repetition_level_text_is_bounded() -> None:
+    # The mappers unescape a whole repetition: components must not hide a count.
+    for body in ("a^\\.in+999999999\\", "x\\F\\^\\.sp 99999\\", "p&\\.spx\\"):
+        with pytest.raises(HL7ParseError):
+            parse_hl7(_msg(body))
+
+
+@pytest.mark.parametrize("seq", ["br", "sp", "in", "ti", "sk", "ce", "fi", "nf", "BR", "In", "Sp"])
+def test_every_directive_path_stays_under_the_cap(seq: str) -> None:
+    tracemalloc.start()
+    for bad in (f"{seq}999999999", f"{seq}+9", f"{seq}-1", f"{seq} 9", f"{seq}1_0", f"{seq}x"):
+        for body in (f"\\.{bad}\\", f"a^b\\.{bad}\\", f"a~\\.{bad}\\", f"\\F\\\\.{bad}\\"):
+            with contextlib.suppress(HL7ParseError):  # refused or accepted, never allocated
+                parse_hl7(_msg(body))
+    _, peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    assert peak < 5_000_000
+
+
+def test_field_count_caps() -> None:
+    limit = parser.MAX_FIELDS_PER_SEGMENT
+    parse_hl7(f"{_MSH}\rZZZ{'|' * limit}\r")
+    with pytest.raises(HL7RefusedError, match="fields"):
+        parse_hl7(f"{_MSH}\rZZZ{'|' * (limit + 1)}\r")
+    many = "".join("ZZZ" + "|" * 900 + "\r" for _ in range(parser.MAX_FIELDS // 900 + 1))
+    with pytest.raises(HL7RefusedError, match="fields"):
+        parse_hl7(f"{_MSH}\r{many}")
+    start = time.perf_counter()
+    with pytest.raises(HL7RefusedError):
+        parse_hl7(f"{_MSH}\rZZZ{'|' * 900_000}\r")
+    assert time.perf_counter() - start < 2.0
+
+
+def test_repetition_cap_is_exactly_one_thousand() -> None:
+    sep = "~"
+    parse_hl7(f"{_MSH}\rPID|1||{sep.join(['1'] * parser.MAX_REPETITIONS)}\r")
+    with pytest.raises(HL7RefusedError):
+        parse_hl7(f"{_MSH}\rPID|1||{sep.join(['1'] * (parser.MAX_REPETITIONS + 1))}\r")
+
+
+def test_twenty_thousand_obx_map_in_one_pass() -> None:
+    from hl7bridge.v2fhir import message_to_bundle
+
+    n = parser.MAX_SEGMENTS - 3
+    head = (
+        "MSH|^~\\&|RIS|HOSPA|HL7BRIDGE|HUB|20261007120000||ORU^R01|BIG1|T|2.3\r"
+        "PID|1||SA1001^^^HOSPA^MR||ZZZSAMPLE^ONE||19800101|F\r"
+        "OBR|1|PL1|ACCQ001|71046^XR^local|R||20261007110000|||||||||||||||20261007120000||CR|F\r"
+    )
+    body = "".join(f"OBX|{i}|TX|RPT^Text||line {i}||||||F\r" for i in range(1, n + 1))
+    start = time.perf_counter()
+    mapped = message_to_bundle(head + body, _registry())
+    elapsed = time.perf_counter() - start
+    assert mapped is not None
+    assert elapsed < 20.0, elapsed
