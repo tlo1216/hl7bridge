@@ -339,7 +339,7 @@ the folder's ACL is whatever that location gives it.
 | Code | Meaning |
 | --- | --- |
 | 0 | Success |
-| 1 | Findings, rejected messages (AE or AR, or any ACK that is not `--expect`), messages that could not be mapped or explained, a Bundle the server did not fully commit, an ADT^A40 refused by `--post` (`to-fhir`), or a merge or create another writer got to first (send again), or a failed check |
+| 1 | Findings, rejected messages (AE or AR, or any ACK that is not `--expect`), a message `send` did not send because the listener would refuse it (not so with `--expect AE`, AR, CE or CR, which sends it to test that refusal), messages that could not be mapped or explained, a Bundle the server did not fully commit, an ADT^A40 refused by `--post` (`to-fhir`), or a merge or create another writer got to first (send again), or a failed check |
 | 2 | Usage or configuration error: bad arguments, a bad profile, a path or database that cannot be used, a port that cannot be bound |
 | 3 | Connection error: a listener or server did not answer, or no ACK came in time |
 | 4 | Internal error: a bug in hl7bridge. Run again with `--debug` and report it |
@@ -375,8 +375,10 @@ could do that print only their class name.
 | Bad month | The usage line, then `error: argument --month: '2026-13' is not a month in the form YYYY-MM` (exit 2) |
 | Missing input file | `error: --path missing.jsonl is not a file.` (and `--dicom DIR is not a folder.`) |
 | Not loopback (`send`, `replay`) | `warning: sending to 192.0.2.10, which is not loopback. MLLP has no encryption; anyone on the network path can read these messages.` |
-| `send --expect AE` | A summary line `  expected AE: 1 of 1`; exit 1 when any ACK differs. Each ACK other than the expected code is listed |
+| `send --expect AE` | A summary line `  expected AE: 1 of 1`; exit 1 when any ACK differs. Each ACK other than the expected code is listed. A negative code (AE, AR, CE, CR) tests the receiver's refusal, so `send` then sends every message of the file, also one that `send` would hold back with `--expect AA` (a segment with no valid id, a second message in it); a wrapper, a file that does not start with MSH and a message with no control id are refused as always. To resend what a listener refused, use `replay` |
 | `send`, input not HL7 | `error: x.hl7 does not start with an MSH segment; nothing sent.` |
+| Batch or file wrapper (`send`, `explain`, `to-fhir`, `lint`, the listener) | `error: x.hl7: batch and file wrappers (BHS, BTS, FHS, FTS) are not supported, send one message per frame.` (`send` adds `Nothing sent.`; the listener answers AR; hl7bridge never reads a BHS, BTS, FHS or FTS segment) |
+| Segment with no valid id (a BOM or NUL before MSH, a lowercase `msh`, `NTE `, a continuation line, a segment that starts with whitespace) | `explain`: `error: x.hl7 message 2: not parseable as HL7 v2: segment 3 does not start with a segment id (a capital letter, then two capital letters or digits) and the field separator.` `send`: `x.hl7 message 2: not sent, not parseable as HL7 v2: segment 3 ...` (the other messages go; exit 1; with `--expect AE`, AR, CE or CR the message is sent, see `send --expect` above). `to-fhir`: `error: x.hl7 message 2: not parseable as HL7 v2: segment 3 ...` for that message only. The position, never the text; each message of a file is checked alone, with its own field separator, and a file is split at each line that starts with a full header, `MSH`, the field separator, four or five distinct punctuation characters and the separator again (a line `MSHIP ...` or `MSH: note` belongs to the message before it) |
 | Replay of a retried message | `skipping 1 duplicate(s): the same bytes as an older row` (the oldest copy is sent) |
 | Bad `--since` | `error: --since 'yesterday' is not an ISO 8601 timestamp.` |
 | Message not HL7 (`explain`) | `error: bad.hl7: not parseable as HL7 v2.` (exit 1; nothing from the file is quoted) |

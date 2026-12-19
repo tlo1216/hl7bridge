@@ -262,7 +262,8 @@ def outcome_for_error(exc: Exception) -> Outcome:
 
 def body_hash(text: str) -> str:
     """SHA-256 of the whole message. The one normalization is the segment
-    terminator (LF and CRLF become CR), which carries no field data."""
+    terminator (LF and CRLF become CR, empty segment lines are dropped),
+    which carries no field data."""
     return hashlib.sha256(normalize_segments(text).encode("utf-8")).hexdigest()
 
 

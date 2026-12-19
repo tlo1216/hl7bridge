@@ -64,15 +64,16 @@ server, all of it.
    `deadline_exceeded`), and the work runs on a bounded pool of the
    listener's own.
 7. **Message identity** is hospital, MSH-3, MSH-4 and MSH-10 within the
-   run, with a hash of the whole message (segment terminators normalized)
-   compared under it. No field is ignored on a resend: a restamped MSH-7
-   is a conflict. The store will follow the same rule when it gains
-   sending application and facility in its key. The first hash that was
-   committed or may have been (timeout, lost or malformed answer, 5xx, a
-   lost create race) holds the identity. A logged duplicate gets AA only
-   while each of its keys is still on the server in the run; otherwise it
-   is written again. Log rows are bound to the FHIR base, and `fhir reset
-   --db` voids the run's rows.
+   run, with a hash of the whole message (segment terminators
+   normalized, empty segment lines dropped) compared under it. No field
+   is ignored on a resend: a restamped MSH-7 is a conflict. The store
+   will follow the same rule when it gains sending application and
+   facility in its key. The first hash that was committed or may have
+   been (timeout, lost or malformed answer, 5xx, a lost create race)
+   holds the identity. A logged duplicate gets AA only while each of its
+   keys is still on the server in the run; otherwise it is written
+   again. Log rows are bound to the FHIR base, and `fhir reset --db`
+   voids the run's rows.
 8. **Stale results.** An ORU older than the report on the server (OBR-22,
    then OBR-25 status rank, a retraction above a correction) writes
    nothing: AE in direct mode, an error on `to-fhir --post`, a skipped

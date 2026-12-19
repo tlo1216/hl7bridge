@@ -5,7 +5,7 @@ All notable changes are listed here. The format follows
 uses [Semantic Versioning](https://semver.org/). Until 1.0.0 the CLI and the
 profile format may still change between minor versions.
 
-## [Unreleased]
+## [Unreleased (0.6.1 candidate)]
 
 ### Fixed
 
@@ -22,6 +22,131 @@ profile format may still change between minor versions.
   The handler is put back on every parse, so a `logging.config.dictConfig`
   that names `hl7` cannot leave it off; this is safe from many threads (direct
   mode parses on a pool) and has no opt-out, which SECURITY.md now says.
+- Formatting escapes with a huge or odd repeat count no longer make the
+  listener build gigabytes of text or fail with `internal_error`. python-hl7
+  reads the count with `int()`, which also takes a sign, spaces and
+  underscores, so `\.in+999999999\`, `\.sp 999999999\` and `\.sp99_999_999\`
+  (and `\.spx\`, which raised an uncaught `ValueError`) are now refused as a
+  `parse_error`: a formatting escape (`\.br`, `\.sp`, `\.in`, `\.ti`, `\.sk`,
+  `\.ce`, `\.fi`, `\.nf`) is accepted only with 0 to 2 ASCII digits, as
+  `has_malformed_escape` already required. Signed counts (the spec's own
+  `\.in+4\`) are refused for now. A message is also refused (on every path that reads a
+  message, files and the `lint`, `explain` and `to-fhir` commands included,
+  not only the listeners) when it holds more than 20,000 segments, more than
+  1,000 fields in a segment, more than 250,000 separators of all four kinds
+  (python-hl7 builds an object, about 160 bytes, for each one: one frame of
+  `^` was 160 MB), a field with more than
+  1,000 repetitions, a field holding an escape that decodes to more than
+  1,000,000 characters, or a message whose decoded text is over 4,000,000
+  (a few formatting escapes could decode to tens of megabytes, echoed in the
+  ACK and stored). The error reply no longer parses a whole oversized MSH
+  line to find the control id (only its first ten fields; an id over 200
+  characters names none). The escape bounds are checked on each component, on each
+  repetition and on the whole field, since the mappers read a whole
+  repetition. MSH-2 must be four or five distinct ASCII punctuation
+  characters other than MSH-1 (a message with a letter, a repeat or a short
+  MSH-2 such as `MSH|^|` was read with python-hl7's defaults, which moved the
+  escape character and the repetition separator out from under these checks);
+  such a message is a `parse_error`. Reading the OBX lines and PID-3 of a
+  message, and every field the FHIR mappers read, no longer scans every
+  segment for each field (a long ORU took minutes).
+- A third party's ACK with a long repeat count in a field is read again: `send`
+  and `replay` reported such an accepted message as failed. A reply is read
+  only through bounded reads, which decode no formatting escape.
+- An empty segment line (a doubled terminator such as CR CR or CR LF CR LF)
+  inside a message no longer makes every field read as empty. Both listeners
+  answered AR `missing_control_id` for such a message, `lint` named the
+  wrong field, and `message_to_bundle` called directly refused it as an
+  unknown hospital; the `to-fhir` command already skipped empty lines. Empty
+  segment lines are now skipped on every path, a lenient reading of a sender
+  fault (CR only ever ends a segment, so they hold no data); the store keeps
+  the raw text as received, and direct mode's resend hash treats the message
+  with and without them as the same message. `send` and `replay` read an ACK
+  with an empty line too. A payload of nothing but terminators is still a
+  `parse_error`.
+- Two messages in one MLLP frame (or one `lint` file) are refused as a
+  `parse_error` (`HL7-001` in `lint`) instead of being read as one message,
+  which stored the second message's report text under the first's control
+  id. Every command shares one check, made before python-hl7 reads the text:
+  - Every segment must start with an id of three characters, the first a
+    capital letter and the others capital letters or digits, followed by the
+    field separator (MSH-1 of the message's first MSH) or the end of the
+    segment. A BOM or NUL before an MSH (`\x00MSH`, `MS\x00H`), a lowercase
+    `msh`, `MSH ` and `NTE ` (the id, then a space) are refused, and the reason
+    names the segment's position, never its text. So are a trailing `\x1a`
+    (Ctrl-Z) or NUL line, a continuation line (a raw line break inside a value
+    leaves a line with no id), and a segment that starts with whitespace
+    (`\r OBX|`): only the start of the whole message loses its leading
+    whitespace, as python-hl7 does. Lines of only whitespace are not checked
+    (python-hl7 reads them as before).
+  - A second MSH at the start of a segment line is refused. So is a second
+    header inside the text, which is a message that lost its segment
+    terminator: `MSH`, the first message's own field separator, four or five
+    pairwise distinct ASCII punctuation characters (none the separator), the
+    separator again, as in `MSH|^~\&|`, and a message type at that header's
+    MSH-9 position (the seventh field after it, in the same segment line):
+    three capital letters, the header's first encoding character, then three
+    capital letters or digits, and optionally another component. Valid text
+    such as `NTE|1||MSH@#$%!@`, base64 ending `^MSH/++++/AAA`, `|MSH|<name>|`
+    or a ZMD field `ZMD|MSH|!@#$|` is not a header. A joined pair is refused
+    whatever the second message's encoding characters.
+  - Batch and file wrappers (BHS, BTS, FHS, FTS) are refused everywhere with
+    one error, "batch and file wrappers (BHS, BTS, FHS, FTS) are not
+    supported, send one message per frame". The commands used to disagree
+    (the listener answered AA for a wrapper plus one message, `send` and
+    `explain` refused it, `to-fhir` read it as two). A wrapper anywhere in a
+    file refuses the whole file.
+  - A file of several messages is split first, at each line that starts with
+    a full header (`MSH`, the field separator, four or five distinct ASCII
+    punctuation characters, the separator again), in `send`, `explain` and
+    `to-fhir` alike. A line `MSHIP ...` or `MSH: note` (or `MSH` and a NUL or
+    DEL) after a raw line break in a value is a continuation line of its
+    message; it used to cut that message short and read the line as another
+    message. The segment ids and the second-header rule are then
+    checked per message, each with its own MSH-1, so one bad message (a raw
+    line break in a value) no longer refuses the others: `explain` and
+    `to-fhir` report it and go on (`to-fhir --post --skip-failures` maps the
+    rest), a `|` message followed by a `#` message are both read, and `send`
+    reports a frame the listener would refuse, does not send it, sends the
+    others and exits 1. Only a frame that will be sent needs a control id,
+    so a refused one with none does not stop the rest. `to-fhir` prints the
+    refusal reason with the segment's position, as `explain` does. With
+    `--expect AE`, `AR`, `CE` or `CR` (a test of the receiver's refusal)
+    `send` skips this check and sends every message; it still refuses a
+    wrapper, a file that does not start with MSH and a message with no
+    control id. `replay` is unchanged. `lint` does not split: a file of
+    several messages gets one HL7-001.
+  - An unescaped header inside a value is refused inbound, where 0.6.0
+    accepted it. A reply is not held to this rule: `send` reads an ACK as
+    sent (MSA-1, MSA-2, one MSH, one MSA), so a third-party AA or NAK that
+    quotes a header in a later segment or in MSA-3 is read by its code.
+  - A refusal answers with the first message's control id (MSH-10) when its
+    MSH line is readable (UNKNOWN otherwise), cut at a second header on that line by the same
+    rule as the refusal (a message type at its MSH-9, such as `ORU^R01`), so
+    an id from a second message that has such a type is not echoed and a value
+    such as `MSH|!@#$` in MSH-5 or MSH-6 does not hide MSH-10. A second header
+    with a bare or lowercase type is not detected (see the limits below), and
+    its fields can then be read as MSH-10, as in 0.6.0.
+    `send` and the listener read the same id.
+  - The second-header scan is linear in the size of the frame: one pattern
+    per candidate reads at most the next seven fields of its line, so a 1 MB
+    frame of `NTE|1||MSH|!@#$|` repeated on one line is scanned in time
+    linear in its size.
+
+  Not detected, a documented limit: a missing terminator (CR) together with a
+  damaged second header, so the second message reads as part of the first.
+  The header is damaged when, for example, it has fewer than four or more
+  than five encoding characters, a repeated one, a character that is not
+  ASCII punctuation (`MSH|^~\é|`), a lowercase `msh`, a space or a NUL
+  inside `MSH` (`MSH |`, `MS\x00H|`), no message type at MSH-9 (a bare
+  `ACK`, or a lowercase `oru^r01`), or another field separator when the second message is only its MSH
+  line. Also not detected: a message whose own header is damaged
+  (`MSH|^~&|`, `MSH|^~\\&|`) in a file of several messages is not a split
+  point, so it joins the message before it, which is refused as more than one
+  MSH segment, and the message numbers after it shift by one (0.6.0 split at
+  every MSH line and still read the message before it). A store row that
+  0.6.0 accepted from a frame with a second MSH segment is now skipped by `fhir sync`, and a
+  listener answers it AR `parse_error` when it is replayed.
 
 ## [0.6.0] - 2026-11-21
 

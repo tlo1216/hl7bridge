@@ -495,6 +495,13 @@ in `tests/unit/test_pipeline.py`; direct mode has its own table in
 Bytes arriving outside MLLP framing get no ACK (nothing addressable) but are
 quarantined as `mllp_junk`.
 
+Segments may end in CR, LF or CR LF. Empty segment lines (a doubled
+terminator such as CR CR) are skipped, a lenient reading of a sender fault
+that holds no data, in the store, direct mode, `to-fhir` and `lint` alike;
+the store keeps the raw text as it was received. A message of nothing but
+terminators, or a frame holding more than one MSH segment (two messages), is
+a `parse_error`.
+
 ## Configuration
 
 Each hospital is one YAML profile. The profile holds everything that
@@ -590,6 +597,14 @@ Contributions are welcome: see [CONTRIBUTING.md](CONTRIBUTING.md). Security
 reports: see [SECURITY.md](SECURITY.md). Changes: see
 [CHANGELOG.md](CHANGELOG.md).
 
+## Using hl7bridge? Tell us
+
+If you use hl7bridge for a class, a test bench, a hackathon or anything else,
+please say so with the [I use hl7bridge](https://github.com/tlo1216/hl7bridge/issues/new?template=using.yml)
+form. One line is plenty. hl7bridge has no telemetry and never reports usage, so
+this is the only way we learn who uses it and what to build next. The form opens a
+public issue: no patient data, please.
+
 ## Repository layout
 
 ```
@@ -622,3 +637,8 @@ Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
 
 HL7 and FHIR are registered trademarks of Health Level Seven International.
 This project is not affiliated with or endorsed by HL7.
+
+The conformance test fixtures (tests/fixtures/conformance) and
+docs/conformance.md contain LOINC codes:
+
+This material contains content from LOINC (http://loinc.org). LOINC is copyright © Regenstrief Institute, Inc. and the Logical Observation Identifiers Names and Codes (LOINC) Committee and is available at no cost under the license at http://loinc.org/license. LOINC® is a registered United States trademark of Regenstrief Institute, Inc.

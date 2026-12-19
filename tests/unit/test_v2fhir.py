@@ -22,6 +22,15 @@ from hl7bridge.profiles import BUNDLED_PROFILES, SAMPLES_DIR
 from hl7bridge.v2fhir import bundle_json, json_text, message_to_bundle, tables
 from hl7bridge.v2fhir import spec as spec_module
 
+from ..blanklines import (
+    BATCH_LED_JOINS,
+    BEFORE_MSH,
+    ONLY_TERMINATORS,
+    TWO_MESSAGE_JOINS,
+    VARIANTS,
+    with_blank_lines,
+)
+
 REPO = Path(__file__).resolve().parents[2]
 GOLDEN = REPO / "tests" / "golden" / "to-fhir"
 UPDATE = os.environ.get("HL7BRIDGE_UPDATE_GOLDEN") == "1"
@@ -143,6 +152,57 @@ def test_same_message_gives_the_same_bundle(registry):
     path = SAMPLES_DIR / "14_hospa_oru_r01_structured.hl7"
     first = bundle_json(message_to_bundle(_text(path), registry))
     assert bundle_json(message_to_bundle(_text(path), registry)) == first
+
+
+@pytest.mark.parametrize("variant", sorted(VARIANTS))
+@pytest.mark.parametrize(
+    "name",
+    ["14_hospa_oru_r01_structured.hl7", "01_hospa_adt_a04.hl7", "08_hospc_adt_a40_merge.hl7"],
+)
+def test_empty_segment_lines_are_skipped(name, variant, registry):
+    clean = _text(SAMPLES_DIR / name)
+    expected = bundle_json(message_to_bundle(clean, registry))
+    assert bundle_json(message_to_bundle(with_blank_lines(variant, clean), registry)) == expected
+
+
+@pytest.mark.parametrize("join", sorted(TWO_MESSAGE_JOINS))
+def test_two_messages_in_one_text_are_refused(join, registry):
+    text = _text(SAMPLES_DIR / "02_hospa_orm_o01.hl7")
+    other = _text(SAMPLES_DIR / "03_hospa_oru_r01_final.hl7")
+    with pytest.raises(MappingError, match=r"^MSH: not parseable as HL7 v2$"):
+        message_to_bundle(TWO_MESSAGE_JOINS[join](text, other), registry)
+
+
+@pytest.mark.parametrize("join", sorted(BATCH_LED_JOINS))
+def test_a_batch_header_first_does_not_hide_a_second_message(join, registry):
+    text = _text(SAMPLES_DIR / "02_hospa_orm_o01.hl7")
+    other = _text(SAMPLES_DIR / "03_hospa_oru_r01_final.hl7")
+    with pytest.raises(MappingError, match=r"^MSH: batch and file wrappers .* not supported"):
+        message_to_bundle(BATCH_LED_JOINS[join](text, other), registry)
+
+
+@pytest.mark.parametrize("join", ["bom", "nul", "no_cr", "mixed_bom", "mixed_nul", "mixed_no_cr"])
+def test_an_adt_then_a_report_is_refused_not_mapped_as_the_patient_alone(join, registry):
+    """The report would be dropped silently: only a Patient comes out of the ADT."""
+    adt = _text(SAMPLES_DIR / "01_hospa_adt_a04.hl7")
+    oru = _text(SAMPLES_DIR / "03_hospa_oru_r01_final.hl7")
+    with pytest.raises(MappingError, match=r"^MSH: not parseable as HL7 v2$"):
+        message_to_bundle(TWO_MESSAGE_JOINS[join](adt, oru), registry)
+
+
+@pytest.mark.parametrize("where", sorted(BEFORE_MSH))
+def test_whitespace_before_an_msh_does_not_hide_a_second_message(where, registry):
+    lead, gap = BEFORE_MSH[where]
+    text = _text(SAMPLES_DIR / "02_hospa_orm_o01.hl7")
+    other = _text(SAMPLES_DIR / "03_hospa_oru_r01_final.hl7")
+    with pytest.raises(MappingError, match=r"^MSH: not parseable as HL7 v2$"):
+        message_to_bundle(lead + text + gap + other, registry)
+
+
+@pytest.mark.parametrize("raw", ONLY_TERMINATORS)
+def test_a_message_of_only_terminators_is_refused(raw, registry):
+    with pytest.raises(MappingError, match=r"^MSH: not parseable as HL7 v2$"):
+        message_to_bundle(raw, registry)
 
 
 def test_entries_are_conditional_updates_with_resolvable_references(registry):
@@ -1005,3 +1065,21 @@ def test_a40_without_an_mrg_segment_is_refused(registry):
     text = _a40().replace("MRG|SC1002^^^HOSPC^MR\r", "")
     with pytest.raises(MappingError, match="MRG-1: the message has no MRG segment"):
         message_to_bundle(text, registry)
+
+
+@pytest.mark.parametrize("batch", ["BHS", "FHS", "BTS", "FTS"])
+def test_a_batch_or_file_wrapper_is_one_clear_refusal(batch, registry):
+    text = _text(SAMPLES_DIR / "02_hospa_orm_o01.hl7")
+    with pytest.raises(MappingError, match=r"^MSH: batch and file wrappers .* not supported"):
+        message_to_bundle(f"{batch}|^~\\&|SENDER\r" + text, registry)
+
+
+@pytest.mark.parametrize(
+    "wrap",
+    [lambda t: "\ufeff" + t, lambda t: "\x00" + t, lambda t: t.replace("PID|", "P\x00D|", 1)],
+    ids=["bom", "nul", "nul_in_id"],
+)
+def test_a_segment_with_no_valid_id_is_refused(wrap, registry):
+    text = _text(SAMPLES_DIR / "01_hospa_adt_a04.hl7")
+    with pytest.raises(MappingError, match=r"^MSH: not parseable as HL7 v2$"):
+        message_to_bundle(wrap(text), registry)

@@ -22,6 +22,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 
 from .errors import HL7ParseError
+from .ingest.parser import check_one_message, check_wrappers, starts_message
 from .logsafety import printable
 
 VALUE_LIMIT = 2000
@@ -355,11 +356,17 @@ class Separators:
 
 
 def split_messages(text: str) -> list[str]:
-    """A file can hold several messages: each starts at an MSH segment."""
+    """A file can hold several messages: each starts at an MSH segment line
+    (``starts_message``). Raises
+    HL7BatchError for a batch or file wrapper anywhere in the file, so no
+    message of it is read. Segment ids and a second header are checked per
+    message (``explain_message``, ``parse_hl7``), so one bad message does not
+    refuse the others."""
     segments = [s for s in text.replace("\r\n", "\r").replace("\n", "\r").split("\r") if s]
+    check_wrappers(segments)  # a wrapper belongs to no one message: refuse the file
     messages: list[list[str]] = []
     for segment in segments:
-        if segment.startswith("MSH") or not messages:
+        if starts_message(segment) or not messages:
             messages.append([])
         messages[-1].append(segment)
     return ["\r".join(m) for m in messages]
@@ -455,6 +462,8 @@ def explain_message(text: str, *, show_all: bool = False) -> list[SegmentView]:
     segments = [s for s in text.replace("\r\n", "\r").replace("\n", "\r").split("\r") if s]
     if not segments:
         raise HL7ParseError("empty message")
+    # One message per call, with the same refusals as send, to-fhir and lint.
+    check_one_message("\r".join(segments) + "\r")
     seps = _separators(segments[0])
     seen: dict[str, int] = {}
     views: list[SegmentView] = []

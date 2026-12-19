@@ -12,6 +12,15 @@ from hl7bridge.lint import lint_text
 from hl7bridge.lint.runner import lint_directory, render_lint_text
 from hl7bridge.profiles import BUNDLED_PROFILES
 
+from ..blanklines import (
+    BATCH_LED_JOINS,
+    BEFORE_MSH,
+    ONLY_TERMINATORS,
+    TWO_MESSAGE_JOINS,
+    VARIANTS,
+    with_blank_lines,
+)
+
 CONFIG_DIR = BUNDLED_PROFILES
 
 
@@ -52,6 +61,37 @@ GOOD_ACK = msg("MSA|AA|RPT1", msg_type="ACK^R01")
 @pytest.mark.parametrize("good", [GOOD_ORM, GOOD_ORU, GOOD_ADT, GOOD_ACK])
 def test_clean_messages_produce_zero_findings(registry, good):
     assert lint_text(good, registry) == []
+
+
+@pytest.mark.parametrize("variant", sorted(VARIANTS))
+def test_empty_segment_lines_are_skipped(registry, variant):
+    assert lint_text(with_blank_lines(variant, GOOD_ORU), registry) == []
+    bad = GOOD_ORM.replace("|C1|", "||")
+    assert lint_text(with_blank_lines(variant, bad), registry) == lint_text(bad, registry)
+
+
+@pytest.mark.parametrize("join", sorted(TWO_MESSAGE_JOINS))
+def test_two_messages_in_one_file_are_hl7_001(registry, join):
+    text = TWO_MESSAGE_JOINS[join](GOOD_ORM, GOOD_ORU.replace("|C1|", "|C2|"))
+    assert rules_of(lint_text(text, registry)) == ["HL7-001"]
+
+
+@pytest.mark.parametrize("join", sorted(BATCH_LED_JOINS))
+def test_a_batch_header_first_does_not_hide_a_second_message(registry, join):
+    text = BATCH_LED_JOINS[join](GOOD_ORM, GOOD_ORU.replace("|C1|", "|C2|"))
+    assert rules_of(lint_text(text, registry)) == ["HL7-001"]
+
+
+@pytest.mark.parametrize("where", sorted(BEFORE_MSH))
+def test_whitespace_before_an_msh_does_not_hide_a_second_message(registry, where):
+    lead, gap = BEFORE_MSH[where]
+    text = lead + GOOD_ORM + gap + GOOD_ORU.replace("|C1|", "|C2|")
+    assert rules_of(lint_text(text, registry)) == ["HL7-001"]
+
+
+@pytest.mark.parametrize("raw", ONLY_TERMINATORS)
+def test_a_message_of_only_terminators_is_hl7_001(registry, raw):
+    assert rules_of(lint_text(raw, registry)) == ["HL7-001"]
 
 
 def test_hl7_001_unparseable(registry):
@@ -180,3 +220,18 @@ def test_lint_directory_reads_any_segment_terminator(tmp_path, registry, termina
     report = lint_directory(tmp_path, registry)
     assert report.files_checked == 1
     assert report.findings == []
+
+
+@pytest.mark.parametrize(
+    "wrap",
+    [
+        lambda t: "BHS|^~\\&|X\r" + t,
+        lambda t: t + "FTS|1\r",
+        lambda t: "\ufeff" + t,
+        lambda t: "\x00" + t,
+        lambda t: t.replace("PID|", "P\x00D|", 1),
+    ],
+    ids=["bhs", "fts", "bom", "nul", "nul_in_id"],
+)
+def test_one_message_with_a_wrapper_or_a_bad_segment_id_is_hl7_001(registry, wrap):
+    assert rules_of(lint_text(wrap(GOOD_ORM), registry)) == ["HL7-001"]

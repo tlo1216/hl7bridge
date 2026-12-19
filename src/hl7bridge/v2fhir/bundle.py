@@ -51,7 +51,7 @@ from pydantic import ValidationError
 from ..config import HospitalConfig, HospitalRegistry
 from ..errors import HL7ParseError, MappingError
 from ..hl7time import message_tz
-from ..ingest.parser import parse_hl7
+from ..ingest.parser import BATCH_REFUSAL, HL7BatchError, parse_hl7
 from .common import MapContext, check_key
 from .encounter import pv1_to_encounter
 from .fields import FieldReader
@@ -164,6 +164,8 @@ def message_to_bundle(text: str, registry: HospitalRegistry) -> MappedMessage:
     HL7 included."""
     try:
         message = parse_hl7(text)
+    except HL7BatchError:
+        raise MappingError("MSH", BATCH_REFUSAL) from None
     except HL7ParseError:
         raise MappingError("MSH", "not parseable as HL7 v2") from None
     reader = FieldReader(message)
