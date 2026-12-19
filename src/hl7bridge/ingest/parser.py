@@ -223,11 +223,15 @@ def _parse_checked(normalized: str) -> hl7.Message:
     """python-hl7's parse with its failures as HL7ParseError. No second-message
     check: the callers that skip it read only the first message's MSH."""
     try:
-        return hl7.parse(normalized)
+        message = hl7.parse(normalized)
     except (hl7.ParseException, ValueError, IndexError) as exc:
         raise HL7ParseError(f"not parseable as HL7 v2: {exc}") from exc
     except AssertionError as exc:  # python-hl7 asserts on repeated encoding characters
         raise HL7ParseError("not parseable as HL7 v2: bad MSH encoding characters") from exc
+    esc = message.esc
+    if esc and esc in normalized and re.search(re.escape(esc) + _COUNT_ESCAPE, normalized):
+        raise HL7ParseError("not accepted: escape sequence repeat count out of range")
+    return message
 
 
 def parse_reply(raw: str) -> hl7.Message:
@@ -310,7 +314,10 @@ def get_repetition_count(message: hl7.Message, ref: str, *, segment_num: int = 1
 # chapter 2.7): separators, highlighting, formatting with an optional
 # count, and hex data in whole bytes. \Z..\ (local), \C..\ and \M..\
 # (character sets) are not decoded, so they count as malformed here.
-_ESCAPE_OK = re.compile(r"[FRSTEHN]|\.(?:br|sp|in|ti|sk|ce|fi|nf)\d*|X(?:[0-9A-Fa-f]{2})+")
+_ESCAPE_OK = re.compile(r"[FRSTEHN]|\.(?:br|sp|in|ti|sk|ce|fi|nf)\d{0,2}|X(?:[0-9A-Fa-f]{2})+")
+
+# Bound escape sequence repeat counts: more than two digits is refused.
+_COUNT_ESCAPE = r"\.(?:br|sp|in|ti|sk|ce|fi|nf)\d{3,}"
 
 
 def has_malformed_escape(raw: str, esc: str) -> bool:
