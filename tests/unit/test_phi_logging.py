@@ -1588,3 +1588,54 @@ def test_dictconfig_naming_hl7_does_not_open_a_leak(capsys):
     err = capsys.readouterr().err
     assert "python-hl7 diagnostic withheld" in err, "nothing logged; test is vacuous"
     assert HL7_CANARY not in err
+
+
+def test_many_threads_parsing_at_once_neither_fail_nor_leak(capsys):
+    """Direct mode parses on a thread pool and every parse puts the handler
+    on the hl7 logger: no thread may see an error, and no raw text may reach
+    stderr, also while the handler is being put back."""
+    import logging.config
+    import threading
+
+    from hl7bridge.ingest.parser import get_field, parse_hl7
+
+    logging.config.dictConfig(
+        {
+            "version": 1,
+            "disable_existing_loggers": False,
+            "handlers": {"err": {"class": "logging.StreamHandler", "stream": "ext://sys.stderr"}},
+            "loggers": {"hl7": {"level": "DEBUG"}},
+            "root": {"handlers": ["err"], "level": "DEBUG"},
+        }
+    )
+    errors: list[BaseException] = []
+    barrier = threading.Barrier(20)
+    # A user's own handler on hl7 makes every install a real reorder, and a
+    # tiny switch interval makes threads interleave inside it.
+    user_handler = logging.NullHandler()
+    logging.getLogger("hl7").handlers.insert(0, user_handler)
+    saved_interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+
+    def work(n: int) -> None:
+        try:
+            barrier.wait()
+            for i in range(60):
+                message = parse_hl7(BAD_ESCAPE_ORU)
+                with contextlib.suppress(Exception):  # only the log output is under test here
+                    get_field(message, "OBX-5")
+                logging.getLogger(f"hl7.lazy_{n}_{i}").error("value [%s]", HL7_CANARY)
+        except BaseException as exc:  # noqa: BLE001  # reported by the main thread below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=work, args=(n,)) for n in range(20)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    sys.setswitchinterval(saved_interval)
+    logging.getLogger("hl7").removeHandler(user_handler)
+    assert errors == []
+    err = capsys.readouterr().err
+    assert "python-hl7 diagnostic withheld" in err, "nothing logged; test is vacuous"
+    assert HL7_CANARY not in err

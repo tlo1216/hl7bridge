@@ -20,7 +20,8 @@ profile format may still change between minor versions.
   `hl7>=0.4.5,<0.7`, the releases tested, and CI runs the tests on the newest
   python-hl7 as well as the locked one (and fails if none newer installs).
   The handler is put back on every parse, so a `logging.config.dictConfig`
-  that names `hl7` cannot leave it off.
+  that names `hl7` cannot leave it off; this is safe from many threads (direct
+  mode parses on a pool) and has no opt-out, which SECURITY.md now says.
 
 ## [0.6.0] - 2026-11-21
 

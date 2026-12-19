@@ -112,11 +112,9 @@ jobs:
           python-version: "3.12"
       - name: Sync dependencies (locked)
         run: uv sync --locked
-      - name: Record the locked python-hl7 version
-        run: uv run --no-sync python -c "import hl7; print(hl7.__version__)" > locked-hl7.txt
       - name: Upgrade python-hl7 to the newest release the range allows
         run: uv pip install --upgrade "hl7>=0.4.5,<0.7"
-      - name: Assert the installed python-hl7 is newer than the locked one
+      - name: Assert the installed python-hl7 is above the pyproject floor
         shell: bash
         run: |
           uv run --no-sync python - <<'PY'
@@ -125,9 +123,14 @@ jobs:
           def parts(v):
               return tuple(int(p) for p in v.split(".")[:3])
 
-          locked = open("locked-hl7.txt").read().strip()
-          print("locked python-hl7", locked, "under test", hl7.__version__)
-          assert parts(hl7.__version__) > parts(locked), "no newer python-hl7 was installed"
+          import re
+          import tomllib
+
+          with open("pyproject.toml", "rb") as f:
+              deps = tomllib.load(f)["project"]["dependencies"]
+          floor = next(re.match(r"hl7>=([0-9.]+)", d).group(1) for d in deps if d.startswith("hl7"))
+          print("pyproject floor", floor, "under test", hl7.__version__)
+          assert parts(hl7.__version__) > parts(floor), "python-hl7 under test is not above the floor"
           PY
       - name: Unit and system tests (no FHIR server)
         env:

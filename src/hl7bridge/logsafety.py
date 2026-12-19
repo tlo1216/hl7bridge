@@ -62,6 +62,7 @@ import logging
 import os
 import re
 import sys
+import threading
 import unicodedata
 from typing import TextIO
 from urllib.parse import urlsplit
@@ -318,15 +319,31 @@ class Hl7Sanitizer(logging.Handler):
             self.handleError(record)
 
 
+_HANDLER_LOCK = threading.Lock()
+
+
 def install_hl7_handler() -> None:
-    """Idempotent: the sanitizing handler first on the ``hl7`` logger, which
-    no longer passes records up to the root logger itself."""
+    """Idempotent and safe to call from many threads (every parse calls it,
+    and direct mode parses on a thread pool): the sanitizing handler first on
+    the ``hl7`` logger, which no longer passes records up to the root logger
+    itself. When it is already first and ``propagate`` is off, nothing is
+    touched. Otherwise a new handler list is built and assigned in one step
+    under a lock, so a record being logged on another thread never sees the
+    list empty or half sorted.
+
+    There is no opt-out: python-hl7 quotes message text in its log records,
+    so a library user cannot keep python-hl7's own records unsanitized. A user
+    handler on ``hl7`` still runs, after ours, on the rewritten record, and a
+    handler on the root logger receives the rewritten record too."""
     logger = logging.getLogger("hl7")
-    if not any(isinstance(h, Hl7Sanitizer) for h in logger.handlers):
-        logger.addHandler(Hl7Sanitizer())
-    # Ours runs first, so a handler a user added to ``hl7`` sees the rewritten record.
-    logger.handlers.sort(key=lambda h: not isinstance(h, Hl7Sanitizer))
-    logger.propagate = False
+    handlers = logger.handlers
+    if handlers and isinstance(handlers[0], Hl7Sanitizer) and not logger.propagate:
+        return
+    with _HANDLER_LOCK:
+        current = list(logger.handlers)
+        ours = next((h for h in current if isinstance(h, Hl7Sanitizer)), None) or Hl7Sanitizer()
+        logger.handlers = [ours, *(h for h in current if h is not ours)]
+        logger.propagate = False
 
 
 def install_third_party_redaction() -> None:
