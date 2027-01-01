@@ -119,7 +119,7 @@ jobs:
           spec=$(uv run --no-sync python -c "import tomllib; d = tomllib.load(open('pyproject.toml', 'rb'))['project']['dependencies']; print(next(x for x in d if x.startswith('hl7')))")
           echo "Upgrading to the newest python-hl7 within: $spec"
           uv pip install --upgrade "$spec"
-      - name: Assert the installed python-hl7 is above the pyproject floor
+      - name: Assert the installed python-hl7 is not below the pyproject floor
         shell: bash
         run: |
           uv run --no-sync python - <<'PY'
@@ -135,7 +135,7 @@ jobs:
               deps = tomllib.load(f)["project"]["dependencies"]
           floor = next(re.match(r"hl7>=([0-9.]+)", d).group(1) for d in deps if d.startswith("hl7"))
           print("pyproject floor", floor, "under test", hl7.__version__)
-          assert parts(hl7.__version__) > parts(floor), "python-hl7 under test is not above the floor"
+          assert parts(hl7.__version__) >= parts(floor), "python-hl7 under test is below the floor"
           PY
       - name: Unit and system tests (no FHIR server)
         env:

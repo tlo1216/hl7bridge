@@ -7,7 +7,7 @@ profile format may still change between minor versions.
 
 ## [Unreleased]
 
-## [0.6.1] - YYYY-MM-DD
+## [0.6.1] - 2027-01-01
 
 ### Security
 
@@ -39,8 +39,14 @@ on mutual TLS, 0.6.0 and later) until you can.
   0.6.0 covered python-hl7's loggers only by the names python-hl7 0.4.5 used, so
   library users and anyone running the listener with their own logging
   configuration (not the `hl7bridge` CLI handler, which withholds it) could
-  write patient text to their logs. 0.6.1 withholds those records and limits
-  the range to `hl7>=0.4.5,<0.7`. (python-hl7 0.5.x was not checked.)
+  write patient text to their logs. 0.6.1 withholds those records.
+- The dependency range is now `hl7>=0.6.2,<0.7` (was `hl7>=0.4.5`).
+  python-hl7 0.6.2 fixes the repeat count
+  ([GHSA-m8p4-3v4j-jr8h](https://github.com/johnpaulett/python-hl7/security/advisories/GHSA-m8p4-3v4j-jr8h))
+  and the logging
+  ([GHSA-357j-9874-p5c7](https://github.com/johnpaulett/python-hl7/security/advisories/GHSA-357j-9874-p5c7))
+  in the library itself. Upgrading only python-hl7 to 0.6.2 covers those two,
+  not the separator, header and segment limits above.
 
 ### Now refused
 
@@ -72,10 +78,8 @@ unparseable) for input 0.6.0 accepted:
   only through its handler filter. One sanitizing handler on the `hl7` logger
   now rewrites every record below it (also a logger created later) and hands
   it to the root handlers, with `propagate` off on `hl7`. python-hl7 0.4's
-  file-path loggers keep their filter. The dependency range is now
-  `hl7>=0.4.5,<0.7`; the tests run on python-hl7 0.4.5 and 0.6.1, and the CI
-  workflow has a job for the newest release in the range (it fails if none newer
-  than the floor installs).
+  file-path loggers keep their filter. The CI workflow has
+  a job for the newest python-hl7 release in the range.
   The handler is put back on every parse, so a `logging.config.dictConfig`
   that names `hl7` cannot leave it off; this is safe from many threads (direct
   mode parses on a pool) and has no opt-out, which SECURITY.md now says.
