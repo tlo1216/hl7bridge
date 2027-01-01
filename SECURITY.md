@@ -40,8 +40,8 @@ fixes.
   identifiers such as accessions and MRNs; treat that output as you would
   the data itself. For library users: importing `hl7bridge.ingest.parser` or constructing the FHIR client (the
   listeners and the mappers do the first) puts a sanitizing
-  handler on the `hl7` logger (python-hl7 quotes message text in its log
-  records), turns `propagate` off there and passes the rewritten record to
+  handler on the `hl7` logger (python-hl7 before 0.6.2 quotes message text in its
+  log records), turns `propagate` off there and passes the rewritten record to
   the root handlers. A `logging.config.dictConfig` that names `hl7` removes
   it until the next message is parsed, which puts it back. There is no
   opt-out.

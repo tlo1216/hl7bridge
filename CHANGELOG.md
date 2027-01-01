@@ -20,7 +20,7 @@ on mutual TLS, 0.6.0 and later) until you can.
   large amount of memory or burn minutes of CPU. Any peer that can connect to
   the listener port is enough for the memory and header paths: the header
   fields read before the message is routed to a facility are parsed for every
-  peer, so no known facility name is needed. The causes: python-hl7 reads a
+  peer, so no known facility name is needed. The causes: python-hl7 before 0.6.2 reads a
   formatting escape's repeat count with `int()`, so an oversized or signed
   count makes it build a very large string; it builds one object for every
   separator in a message, so very large frames of separators cost a great deal
@@ -33,8 +33,8 @@ on mutual TLS, 0.6.0 and later) until you can.
   treat 0.5.0 and 0.6.0 as exposed. `lint`, `explain` and `to-fhir` read files
   you hold and are affected only by files you give them. A frame just inside
   the new limits is accepted and can still cost about 2 s and 40 MB.
-- With python-hl7 0.6.1 (the version a default install resolves, because the
-  range was `hl7>=0.4.5`), python-hl7 itself logs a bad escape sequence with
+- With python-hl7 0.6.0 or 0.6.1 (a default install resolved 0.6.1 until
+  0.6.2 came out on 2027-01-01), python-hl7 itself logs a bad escape sequence with
   the whole field text on the `hl7.util` logger. The filter in 0.5.0 and
   0.6.0 covered python-hl7's loggers only by the names python-hl7 0.4.5 used, so
   library users and anyone running the listener with their own logging
@@ -45,8 +45,10 @@ on mutual TLS, 0.6.0 and later) until you can.
   ([GHSA-m8p4-3v4j-jr8h](https://github.com/johnpaulett/python-hl7/security/advisories/GHSA-m8p4-3v4j-jr8h))
   and the logging
   ([GHSA-357j-9874-p5c7](https://github.com/johnpaulett/python-hl7/security/advisories/GHSA-357j-9874-p5c7))
-  in the library itself. Upgrading only python-hl7 to 0.6.2 covers those two,
-  not the separator, header and segment limits above.
+  in the library itself. Upgrading only python-hl7 is not enough: 0.6.2 limits
+  the repeated text of each value, and adds none of the limits per message
+  above, so upgrade hl7bridge too. If your installer holds back new releases,
+  allow python-hl7 0.6.2, or it may keep you on hl7bridge 0.6.0.
 
 ### Now refused
 
@@ -85,7 +87,7 @@ unparseable) for input 0.6.0 accepted:
   mode parses on a pool) and has no opt-out, which SECURITY.md now says.
 - Formatting escapes with a huge or odd repeat count no longer make the
   listener build gigabytes of text or fail with `internal_error`. python-hl7
-  reads the count with `int()`, which also takes a sign, spaces and
+  before 0.6.2 reads the count with `int()`, which also takes a sign, spaces and
   underscores, and raises on anything else (an uncaught `ValueError`); all of
   those are now refused as a `parse_error`: a formatting escape (`\.br`, `\.sp`, `\.in`, `\.ti`, `\.sk`,
   `\.ce`, `\.fi`, `\.nf`) is accepted only with 0 to 2 ASCII digits (0.6.0
